@@ -1,11 +1,12 @@
-import json
 import os
 import re
 import string
-
+import json
 import numpy as np
 import pandas as pd
 from nltk.corpus import stopwords
+
+from data_utils import get_document_payload
 
 
 def remove_stopwords(text, language):
@@ -31,20 +32,21 @@ def create_df_annotations(path, crossvalfolds={}):
     for filename in os.listdir(path):
         with open(os.path.join(path, filename), 'r', encoding='utf8') as f:
             data = json.load(f)
-            annotations = data["annotations"]
+            document_data, annotations = get_document_payload(data)
 
             split = int(crossvalfolds[filename.split('_')[1].split('.')[0]])
 
             for annotation in annotations:
-                if annotation["name"] != 'conc' and annotation["name"] != 'prem':
+                if annotation.get("name") not in ('conc', 'prem'):
                     continue
-                document = data["document"]["name"]
-                name = annotation["name"]
-                _id = annotation["_id"]
-                text = data["document"]["plainText"][int(annotation["start"]):int(annotation["end"])]
+                document = document_data.get('name') or data.get('document', {}).get('name') or filename
+                name = annotation.get("name")
+                _id = annotation.get("_id") or annotation.get("id") or annotation.get("attributes", {}).get("ID")
+                plain_text = document_data.get('plainText') or data.get('document', {}).get('plainText') or ''
+                text = plain_text[int(annotation.get("start", 0)):int(annotation.get("end", 0))]
                 # attribute extraction, NaN if that attribute is not present
-                T = uniform(annotation["attributes"].get("T", np.nan))
-                S = uniform(annotation["attributes"].get("S", np.nan))
+                T = uniform(annotation.get("attributes", {}).get("T", np.nan))
+                S = uniform(annotation.get("attributes", {}).get("S", np.nan))
 
                 text = clean(text, 'english')
                 text = text.lstrip('‘’\'\n0123456789.-–…;;) ')
@@ -95,7 +97,8 @@ def create_df_all_sentences(path, crossvalfolds={}):
     for filename in os.listdir(path):
         with open(os.path.join(path, filename), 'r', encoding='utf8') as f:
             data = json.load(f)
-            plainText = data["document"]["plainText"]
+            document_data, annotations = get_document_payload(data)
+            plainText = document_data.get('plainText') or data.get('document', {}).get('plainText') or ''
 
             # text cleaning
             plainText = clean(plainText, 'english')
@@ -111,15 +114,14 @@ def create_df_all_sentences(path, crossvalfolds={}):
 
             split = int(crossvalfolds[filename.split('_')[1].split('.')[0]])
 
-            annotations = data["annotations"]
             for annotation in annotations:
-                if annotation["name"] != 'conc' and annotation["name"] != 'prem':
+                if annotation.get("name") not in ('conc', 'prem'):
                     continue
 
-                document = annotation["document"]
-                name = annotation["name"]
+                document = annotation.get('document') or document_data.get('_id') or filename
+                name = annotation.get("name")
                 # take the annotation from the unmodified text because 'start' and 'end' refer to that
-                text = data["document"]["plainText"][int(annotation["start"]):int(annotation["end"])]
+                text = plainText[int(annotation.get("start", 0)):int(annotation.get("end", 0))]
                 # text cleaning to match the one in sentences
                 text = clean(text, 'english')
                 text = text.lstrip('‘’\'\n\t0123456789.-–…;) ')
@@ -145,5 +147,5 @@ def create_df_all_sentences(path, crossvalfolds={}):
 # dataframes creation
 crossvalfolds = {'1000': '1', '1001': '1', '1002': '1', '1003': '2', '1004': '2', '1005': '2', '1006': '3', '1007': '3', '1008': '3', '1009': '4', '1010': '4', '1011': '4', '1012': '5', '1013': '5', '1014': '5', '1015': '3',
                  '1016': '1', '1017': '1', '1018': '1', '1019': '1', '1020': '1', '1021': '2', '1022': '2', '1023': '2', '1024': '2', '1025': '5', '1026': '5', '1027': '3', '1028': '3', '1029': '3', '1030': '4', '1031': '4', '1032': '4', '1033': '4', '1034': '4', '1035': '2', '1036': '3', '1037': '5', '1038': '5', '1039': '5'}
-create_df_annotations('.\\demosthenes_dataset_json', crossvalfolds=crossvalfolds)
-create_df_all_sentences('.\\demosthenes_dataset_json', crossvalfolds=crossvalfolds)
+create_df_annotations(os.path.join(os.path.dirname(__file__), 'demosthenes_updated_json'), crossvalfolds=crossvalfolds)
+create_df_all_sentences(os.path.join(os.path.dirname(__file__), 'demosthenes_updated_json'), crossvalfolds=crossvalfolds)

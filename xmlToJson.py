@@ -128,4 +128,4 @@ def convert_to_json(xml_files_path, base_id=0, plain_text_presence=True, languag
         json_file.write(']}')
 
 
-convert_to_json('.\\demosthenes_dataset', base_id=1000, plain_text_presence=True, language='english')
+convert_to_json(r"C:\Users\dodo0\Desktop\Tesi LLM\demosthenes\demosthenes_updated", base_id=1000, plain_text_presence=True, language='english')
