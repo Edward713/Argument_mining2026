@@ -1,103 +1,273 @@
 import asyncio
+import json
 import os
 import sys
-import google.generativeai as genai
+from pathlib import Path
+from typing import Any, Dict, List
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-# Configura l'API key di Gemini
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / "config.env"
+
+if ENV_FILE.exists():
+    load_dotenv(ENV_FILE)
+else:
+    load_dotenv()
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
-    raise ValueError("Assicurati di aver impostato la variabile d'ambiente GEMINI_API_KEY.")
-
-genai.configure(api_key=GEMINI_API_KEY)
-
-async def main():
-    # 1. Configurazione del server MCP (avvia server.py tramite STDIO)
-    server_params = StdioServerParameters(
-        command=sys.executable,  # Usa l'eseguibile Python corrente
-        args=["mcp_server.py"],      # Il tuo file server MCP FastMCP
-        env=None
+    raise RuntimeError(
+        "GEMINI_API_KEY non trovata."
     )
 
-    print("Connessione al server MCP in corso...")
-    
-    async with stdio_client(server_params) as (read, write):
-        async with ClientSession(read, write) as session:
-            # Inizializza la sessione MCP
-            await session.initialize()
-            print("Connesso con successo al server MCP!\n")
 
-            # 2. Recupera la lista dei tool dal server MCP
-            mcp_tools_response = await session.list_tools()
-            
-            # Converti i tool MCP nel formato compatibile con Google Gemini
-            gemini_tools = []
-            for tool in mcp_tools_response.tools:
-                gemini_tools.append({
-                    "name": tool.name,
-                    "description": tool.description or "",
-                    "parameters": tool.inputSchema
-                })
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+SERVER_FILE = Path(
+    os.getenv("MCP_SERVER_FILE", str(BASE_DIR / "mcp_server.py"))
+).expanduser().resolve()
 
-            # 3. Inizializza il modello Gemini (Gemini 2.5 Flash o 1.5 Flash)
-            # Entrambi sono estremamente veloci, economici e con Free Tier
-            model = genai.GenerativeModel(
-                model_name="gemini-2.5-flash",
-                tools=gemini_tools
+
+SYSTEM_INSTRUCTION = """
+Sei l'agente legale del corpus Demosthenes.
+
+Obbligatorio:
+1. Per giudici, parti, anno o identificativi/nome di UNA sentenza: usa get_metadata.
+2. Se il nome è ambiguo: usa list_cases e poi get_metadata.
+3. "Per elementi di una catena argomentativa usa get_chain_elements. "
+"Per le PREMESSE usa kind='prem'. "
+"Per le CONCLUSIONI usa kind='conc'. "
+"Se l'utente chiede solo gli identificativi, usa include_text=false. "
+"Se chiede anche il testo, usa include_text=true. "
+- Se l'utente chiede tutte le premesse o tutte le conclusioni
+  di una sentenza e non specifica una catena, usa
+  get_chain_elements con chain="".
+- Se l'utente specifica una catena, passa quella catena.
+- Non chiamare get_metadata per recuperare elementi argomentativi.
+4. Per relazioni di supporto/attacco: usa get_relations.
+5. Per domande su TUTTE LE SENTENZE DI UN GIUDICE: usa find_cases_by_judge.
+6. Per domande su TUTTE LE SENTENZE PERTINENTI A UN ARGOMENTO: usa search_cases_by_topic.
+7. Usa search_semantic_topic SOLO come fallback per domande concettuali quando nessun tool strutturato è sufficiente.
+
+REGOLE DI EFFICIENZA:
+- Quando l'utente chiede solo gli identificativi delle premesse, chiama
+  get_chain_premises con include_text=false.
+- Quando l'utente chiede anche il testo delle premesse, usa include_text=true.
+- Non chiedere al tool campi che l'utente non ha richiesto.
+- Non ripetere informazioni già presenti nel risultato del tool.
+- Non duplicare chiamate già eseguite.
+- Non inventare dati che non sono presenti nei risultati MCP.
+
+Non usare la ricerca semantica generica per metadati, giudici o ricerche
+multi-documento per argomento.
+"""
+
+
+def _schema_to_dict(schema):
+    """Per ottenere dict accettabile dall'SDK."""
+    if schema is None:
+        return {"type": "object", "properties": {}}
+
+    if isinstance(schema, dict):
+        return schema
+
+    if hasattr(schema, "model_dump"):
+        return schema.model_dump(exclude_none=True)
+
+    if hasattr(schema, "dict"):
+        return schema.dict(exclude_none=True)
+
+    try:
+        return json.loads(schema.model_dump_json(exclude_none=True))
+    except Exception:
+        return {"type": "object", "properties": {}}
+
+
+def build_gemini_tools(mcp_tools):
+    declarations = []
+
+    for tool in mcp_tools:
+        schema = _schema_to_dict(getattr(tool, "inputSchema", None))
+        declarations.append(
+            types.FunctionDeclaration(
+                name=tool.name,
+                description=tool.description or "",
+                parameters=schema,
+            )
+        )
+
+    return [types.Tool(function_declarations=declarations)]
+
+
+def extract_text_from_mcp_result(result) -> str:
+    """Estrae testo e segnala errori MCP"""
+    chunks = []
+
+    for content in getattr(result, "content", []) or []:
+        if getattr(content, "type", None) == "text":
+            chunks.append(getattr(content, "text", ""))
+
+    text = "\n".join(x for x in chunks if x)
+
+    if getattr(result, "isError", False):
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "MCP_TOOL_ERROR",
+                "message": text or "Il tool ha restituito un errore.",
+            },
+            ensure_ascii=False,
+        )
+
+    return text or json.dumps(
+        {"ok": True, "message": "Il tool non ha restituito testo."},
+        ensure_ascii=False,
+    )
+
+
+def get_function_calls(response):
+    """Restituisce tutte le function call presenti nella risposta corrente"""
+    calls = []
+
+    for candidate in getattr(response, "candidates", []) or []:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", []) or []:
+            fn_call = getattr(part, "function_call", None)
+            if fn_call is not None and getattr(fn_call, "name", None):
+                calls.append(fn_call)
+
+    return calls
+
+
+async def handle_function_calls(response, session, chat):
+    """
+    Esegue tutte le function call richieste dal modello e reinvia i risultati
+    in un singolo messaggio di tool response
+    """
+    max_rounds = 12
+
+    for _ in range(max_rounds):
+        calls = get_function_calls(response)
+
+        if not calls:
+            return response
+
+        response_parts = []
+
+        for fn_call in calls:
+            tool_name = str(fn_call.name)
+            tool_args = dict(fn_call.args or {})
+
+            print(
+                f"\n[LLM -> MCP] {tool_name}({tool_args})",
+                flush=True,
             )
 
-            # Avvia la chat
-            chat = model.start_chat(enable_automatic_function_calling=False)
+            try:
+                mcp_result = await session.call_tool(tool_name, tool_args)
+                output = extract_text_from_mcp_result(mcp_result)
+            except Exception as exc:
+                output = json.dumps(
+                    {
+                        "ok": False,
+                        "error": "MCP_CALL_EXCEPTION",
+                        "tool": tool_name,
+                        "message": str(exc),
+                    },
+                    ensure_ascii=False,
+                )
 
-            print("=== Agente Legale Demosthenes Avviato ===")
-            print("Puoi fare domande sul corpus (scrivi 'exit' per uscire).\n")
+            print(
+                f"[MCP -> LLM] {tool_name}: {len(output)} token",
+                flush=True,
+            )
+
+            response_parts.append(
+                types.Part.from_function_response(
+                    name=tool_name,
+                    response={"result": output},
+                )
+            )
+
+        response = chat.send_message(response_parts)
+
+    raise RuntimeError(
+        "Numero massimo di round di function calling superato. "
+    )
+
+
+async def main():
+    if not SERVER_FILE.exists():
+        raise FileNotFoundError(
+            f"Server MCP non trovato: {SERVER_FILE}"
+        )
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+
+    server_env = dict(os.environ)
+
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(SERVER_FILE)],
+        env=server_env,
+    )
+
+    print("[CLIENT] Connessione al server MCP...", flush=True)
+
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            tools_response = await session.list_tools()
+            mcp_tools = list(tools_response.tools)
+
+            if not mcp_tools:
+                raise RuntimeError("Il server MCP non mostra alcun tool.")
+
+            gemini_tools = build_gemini_tools(mcp_tools)
+
+            chat = client.chats.create(
+                model=MODEL_NAME,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    tools=gemini_tools,
+                ),
+            )
+
+            print("\n=== Dataset Demosthenes ===")
+            print("Scrivi 'exit' per uscire.\n")
 
             while True:
                 user_input = input("Utente: ").strip()
-                if user_input.lower() in ["exit", "quit"]:
+
+                if user_input.lower() in {"exit", "quit"}:
                     break
+
                 if not user_input:
                     continue
 
-                # Invia la domanda dell'utente a Gemini
-                response = chat.send_message(user_input)
+                try:
+                    response = chat.send_message(user_input)
+                    response = await handle_function_calls(
+                        response, session, chat
+                    )
+                    print(
+                        f"\nAgente Gemini: {response.text}\n"
+                        + "-" * 60,
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(
+                        f"\n[ERROR] {type(exc).__name__}: {exc}\n"
+                        + "-" * 60,
+                        flush=True,
+                    )
 
-                # Loop di gestione del Function Calling (se Gemini richiede di eseguire un tool)
-                while response.candidates and response.candidates[0].content.parts:
-                    part = response.candidates[0].content.parts[0]
-                    
-                    # Controlla se il modello vuole chiamare una funzione MCP
-                    if hasattr(part, 'function_call') and part.function_call.name:
-                        fn_call = part.function_call
-                        tool_name = fn_call.name
-                        tool_args = dict(fn_call.args)
-
-                        print(f"\n[LLM -> MCP Tool Call]: Invoco '{tool_name}' con argomenti: {tool_args}")
-
-                        # Esegui la funzione sul Server MCP
-                        mcp_result = await session.call_tool(tool_name, tool_args)
-                        
-                        # Estrai il testo restituito dal tool
-                        tool_output_text = "\n".join([c.text for c in mcp_result.content if c.type == "text"])
-                        print(f"[MCP Tool Output]: Ricevuti {len(tool_output_text)} caratteri.\n")
-
-                        # Invia la risposta del tool indietro a Gemini
-                        response = chat.send_message(
-                            genai.types.Content(
-                                parts=[
-                                    genai.types.Part.from_function_response(
-                                        name=tool_name,
-                                        response={"result": tool_output_text}
-                                    )
-                                ]
-                            )
-                        )
-                    else:
-                        # Se il modello restituisce una risposta di testo finale
-                        break
-
-                print(f"\nAgente Gemini: {response.text}\n" + "-"*50)
 
 if __name__ == "__main__":
     asyncio.run(main())

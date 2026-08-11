@@ -1,0 +1,14 @@
+Sentenza: 1000. "A2008_Commission... v Salzgitter AG"
+Testo Sentenza: stringa con il testo successiva al nome
+Argomento/Catena Logica: A
+Annotations:
+name: Il tipo di nodo argomentativo:
+"prem" (Premise): Una premessa (fatto, norma, precedente o interpretazione).
+"conc" (Conclusion): La conclusione a cui conducono una o più premesse.  
+start e end: Gli indici posizionali (offset) che indicano dove inizia e dove finisce il testo di quel nodo all'interno di plainText.  
+attributes: I metadati e le relazioni logiche del nodo:
+ID: L'identificativo del nodo (es. "A1", "A14", "B1"). La lettera indica la catena argomentativa di appartenenza; il numero indica il singolo passaggio.  
+T (Type): Definisce se la premessa è basata su fatti ("F"), su questioni di diritto ("L"), o su entrambi ("L|F").  
+S (Source): La fonte della premessa (es. "Rule" per leggi/trattati, "Prec" per giurisprudenza/precedenti, "Itpr" per interpretazioni giudiziarie).  
+SUP (Support): Crea la catena logica. Indica l'ID dei nodi che supportano questo elemento (es. "SUP": ["A1", "A3"]).  
+ATT (Attack): Indica se questo elemento attacca o confuta un altro nodo (relazione di contro-argomentazione).  
