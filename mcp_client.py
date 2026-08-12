@@ -32,6 +32,8 @@ SERVER_FILE = Path(
     os.getenv("MCP_SERVER_FILE", str(BASE_DIR / "mcp_server.py"))
 ).expanduser().resolve()
 
+seen_calls = set() 
+
 
 SYSTEM_INSTRUCTION = """
 Sei l'agente legale del corpus Demosthenes.
@@ -54,7 +56,7 @@ Obbligatorio:
 6. Per domande su TUTTE LE SENTENZE PERTINENTI A UN ARGOMENTO: usa search_cases_by_topic.
 7. Usa search_semantic_topic SOLO come fallback per domande concettuali quando nessun tool strutturato è sufficiente.
 
-REGOLE DI EFFICIENZA:
+REGOLE:
 - Quando l'utente chiede solo gli identificativi delle premesse, chiama
   get_chain_premises con include_text=false.
 - Quando l'utente chiede anche il testo delle premesse, usa include_text=true.
@@ -62,6 +64,19 @@ REGOLE DI EFFICIENZA:
 - Non ripetere informazioni già presenti nel risultato del tool.
 - Non duplicare chiamate già eseguite.
 - Non inventare dati che non sono presenti nei risultati MCP.
+- Per richieste che chiedono tutti gli elementi di un documento
+  (es. tutte le conclusioni o tutte le premesse), usa
+  get_document_elements. Non usare get_chain_elements senza
+  una catena specifica.
+
+- Usa get_chain_elements solo quando l'utente specifica una
+  particolare catena.
+
+- Non ripetere una chiamata MCP con gli stessi argomenti.
+
+- Per una richiesta document-level semplice, dopo aver ricevuto
+  il risultato del tool rispondi direttamente all'utente senza
+  effettuare ulteriori chiamate MCP.
 
 Non usare la ricerca semantica generica per metadati, giudici o ricerche
 multi-documento per argomento.
@@ -69,7 +84,7 @@ multi-documento per argomento.
 
 
 def _schema_to_dict(schema):
-    """Per ottenere dict accettabile dall'SDK."""
+    """Per ottenere dict dall'SDK."""
     if schema is None:
         return {"type": "object", "properties": {}}
 
@@ -104,7 +119,7 @@ def build_gemini_tools(mcp_tools):
     return [types.Tool(function_declarations=declarations)]
 
 
-def extract_text_from_mcp_result(result) -> str:
+def extract_text_from_mcp_result(result):
     """Estrae testo e segnala errori MCP"""
     chunks = []
 
@@ -147,9 +162,10 @@ def get_function_calls(response):
 async def handle_function_calls(response, session, chat):
     """
     Esegue tutte le function call richieste dal modello e reinvia i risultati
-    in un singolo messaggio di tool response
+    in un singolo messaggio di tool response.
     """
-    max_rounds = 12
+    max_rounds = 8
+    seen_calls = set()
 
     for _ in range(max_rounds):
         calls = get_function_calls(response)
@@ -168,19 +184,39 @@ async def handle_function_calls(response, session, chat):
                 flush=True,
             )
 
-            try:
-                mcp_result = await session.call_tool(tool_name, tool_args)
-                output = extract_text_from_mcp_result(mcp_result)
-            except Exception as exc:
+            call_key = (
+                tool_name,
+                json.dumps(tool_args, sort_keys=True, ensure_ascii=False),
+            )
+
+            if call_key in seen_calls:
                 output = json.dumps(
                     {
                         "ok": False,
-                        "error": "MCP_CALL_EXCEPTION",
-                        "tool": tool_name,
-                        "message": str(exc),
+                        "error": "DUPLICATE_TOOL_CALL",
+                        "message": (
+                            "Questa identica chiamata è già stata eseguita. "
+                            "Non ripeterla: usa il risultato precedente e rispondi all'utente."
+                        ),
                     },
                     ensure_ascii=False,
                 )
+                print("[CLIENT] Chiamata duplicata bloccata.", flush=True)
+            else:
+                seen_calls.add(call_key)
+                try:
+                    mcp_result = await session.call_tool(tool_name, tool_args)
+                    output = extract_text_from_mcp_result(mcp_result)
+                except Exception as exc:
+                    output = json.dumps(
+                        {
+                            "ok": False,
+                            "error": "MCP_CALL_EXCEPTION",
+                            "tool": tool_name,
+                            "message": str(exc),
+                        },
+                        ensure_ascii=False,
+                    )
 
             print(
                 f"[MCP -> LLM] {tool_name}: {len(output)} token",
@@ -197,7 +233,7 @@ async def handle_function_calls(response, session, chat):
         response = chat.send_message(response_parts)
 
     raise RuntimeError(
-        "Numero massimo di round di function calling superato. "
+        "Numero massimo di round di calling superato. "
     )
 
 

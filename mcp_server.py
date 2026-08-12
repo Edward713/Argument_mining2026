@@ -47,11 +47,11 @@ print(
 )
 
 
-def _json(data) -> str:
+def _json(data):
     return json.dumps(data, ensure_ascii=False, default=str)
 
 
-def _filter_doc(frame, doc_id: Optional[str]):
+def _filter_doc(frame, doc_id):
     if not doc_id:
         return frame
 
@@ -121,6 +121,7 @@ def get_chain_elements(
             "error": "INVALID_KIND",
             "message": "kind deve essere 'prem' oppure 'conc'."
         })
+
 
     query_df = _filter_doc(df, doc_id)
 
@@ -215,6 +216,63 @@ def get_relations(
             "results": results,
         }
     )
+
+
+@mcp.tool()
+def get_document_elements(
+    doc_id: str = "",
+    kind: str = "conc",
+    include_text: bool = False,
+    limit: int = 100,
+) -> str:
+    """Recupera tutti gli elementi di un determinato tipo per un documento."""
+
+    doc_id = str(doc_id or "").strip()
+    kind = str(kind or "").strip().casefold()
+
+    if not doc_id:
+        return _json({
+            "ok": False,
+            "error": "MISSING_DOC_ID",
+            "message": "doc_id è obbligatorio."
+        })
+
+    if kind not in {"prem", "conc"}:
+        return _json({
+            "ok": False,
+            "error": "INVALID_KIND",
+            "message": "kind deve essere 'prem' oppure 'conc'."
+        })
+
+    query_df = _filter_doc(df, doc_id)
+
+    query_df = query_df[
+        query_df["element"].astype(str).str.strip().str.casefold() == kind
+    ]
+
+    query_df = query_df.head(max(1, min(int(limit), 500)))
+
+    results = []
+
+    for _, row in query_df.iterrows():
+        item = {
+            "id": str(row.get("id", "")),
+            "chain": str(row.get("chain", "")),
+            "kind": str(row.get("element", "")),
+        }
+
+        if include_text:
+            item["text"] = str(row.get("text", ""))
+
+        results.append(item)
+
+    return _json({
+        "ok": True,
+        "doc_id": doc_id,
+        "kind": kind,
+        "count": len(results),
+        "results": results,
+    })
 
 
 @mcp.tool()
