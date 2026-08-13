@@ -6,7 +6,7 @@ from typing import Literal, Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from agent import (
+from pre_agent import (
     find_case_metadata,
     prepare_agent_data,
     semantic_search,
@@ -436,7 +436,6 @@ def search_semantic_topic(topic_query: str, top_k: int = 3) -> str:
             "results": results,
         }
     )
-
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

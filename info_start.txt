@@ -12,3 +12,6 @@ T (Type): Definisce se la premessa è basata su fatti ("F"), su questioni di dir
 S (Source): La fonte della premessa (es. "Rule" per leggi/trattati, "Prec" per giurisprudenza/precedenti, "Itpr" per interpretazioni giudiziarie).  
 SUP (Support): Crea la catena logica. Indica l'ID dei nodi che supportano questo elemento (es. "SUP": ["A1", "A3"]).  
 ATT (Attack): Indica se questo elemento attacca o confuta un altro nodo (relazione di contro-argomentazione).  
+
+to start: RUN mcp_client
+
