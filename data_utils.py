@@ -1,10 +1,5 @@
-import json
-from pathlib import Path
-
-
-
+# Normalizza un attributo tra lista, stringa separata da | o scalare
 def as_list(value):
-    """Normalizza un attributo che può essere lista, stringa separata da | o scalare."""
     if value is None:
         return []
     if isinstance(value, list):
@@ -19,8 +14,8 @@ def as_list(value):
     return [value]
 
 
+# Restituisce il primo valore non vuoto
 def first_non_empty(*values, default=None):
-    """Restituisce il primo valore non vuoto."""
     for value in values:
         if value is None:
             continue
@@ -32,10 +27,8 @@ def first_non_empty(*values, default=None):
     return default
 
 
+# Normalizza la struttura del documento e delle annotazioni JSON
 def get_document_payload(data):
-    """
-    Normalizza gli schemi JSON
-    """
     if isinstance(data, list):
         return {}, [x for x in data if isinstance(x, dict)]
 
@@ -60,23 +53,8 @@ def get_document_payload(data):
     return document_data, [x for x in annotations if isinstance(x, dict)]
 
 
-def iter_json_documents(folder_path):
-    """Yield dei JSON del dataset"""
-    folder = Path(folder_path).expanduser().resolve()
-    if not folder.exists():
-        raise FileNotFoundError(f"La cartella '{folder}' non esiste.")
-    if not folder.is_dir():
-        raise NotADirectoryError(f"'{folder}' non è una cartella.")
-
-    for file_path in sorted(folder.glob("*.json")):
-        with file_path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        document_data, annotations = get_document_payload(data)
-        yield file_path, data, document_data, annotations
-
-
+# Estrae il testo principale del documento
 def extract_plain_text(document_data):
-    """Estrae il testo principale dai nomi di campo usati dal corpus."""
     if not isinstance(document_data, dict):
         return ""
 
@@ -94,8 +72,8 @@ def extract_plain_text(document_data):
     return ""
 
 
+# Estrae lo span annotato usando gli indici start/end
 def extract_annotation_text(annotation, document_data):
-    """Estrae il testo annotato usando start/end sul testo originale."""
     if not isinstance(annotation, dict):
         return ""
 

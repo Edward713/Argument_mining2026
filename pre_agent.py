@@ -1,11 +1,16 @@
+# Preparazione dati per caricamento corpus e ricerca vettoriale in base a JSON ed embedding
 import json
+import hashlib
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+from create_df import CROSSVALFOLDS, _fold_for
 
 from data_utils import (
     as_list,
@@ -21,12 +26,8 @@ except ImportError:
     SentenceTransformer = None
 
 
-def _safe_list(value: Any) -> List[Any]:
-    return as_list(value)
-
-
+# Estrae l'anno dalla parte iniziale del provvedimento
 def _extract_year(text: str) -> Optional[int]:
-    """Estrae l'anno dalla parte iniziale del provvedimento, se presente."""
     if not text:
         return None
     head = text[:2500]
@@ -34,10 +35,8 @@ def _extract_year(text: str) -> Optional[int]:
     return int(matches[0]) if matches else None
 
 
+# Estrae le parti dal testo (fallback)
 def _extract_parties(text: str) -> List[str]:
-    """
-    Fallback best-effort per il JSON fornito, estrae le parti dal testo.
-    """
     if not text:
         return []
 
@@ -71,8 +70,8 @@ def _extract_parties(text: str) -> List[str]:
     return parties[:10]
 
 
+# Estrae i giudici dal blocco 'composed of ... Judges'
 def _extract_judges(text: str) -> List[str]:
-    """Estrae i giudici dal blocco 'composed of ... Judges'."""
     if not text:
         return []
 
@@ -85,7 +84,6 @@ def _extract_judges(text: str) -> List[str]:
         return []
 
     block = re.sub(r"\s+", " ", match.group("names")).strip(" ,.")
-    # Elimina eventuali qualifiche residue prima del primo nome iniziale.
     name_match = re.search(
         r"(?P<names>[A-Z](?:\.[A-Z])?\.\s*[A-Z][A-Za-zÀ-ÖØ-öø-ÿ.-]+.*)$",
         block,
@@ -109,8 +107,8 @@ def _extract_judges(text: str) -> List[str]:
     return result[:30]
 
 
+# Legge metadata strutturati o usa fallback sul testo
 def infer_document_metadata(document_data):
-    """Legge metadata strutturati e usa fallback sul plainText quando mancano."""
     metadata = document_data.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
 
@@ -131,8 +129,8 @@ def infer_document_metadata(document_data):
     if year is None:
         year = document_data.get("year")
 
-    judges = _safe_list(judges)
-    parties = _safe_list(parties)
+    judges = as_list(judges)
+    parties = as_list(parties)
 
     if not judges:
         judges = _extract_judges(text)
@@ -148,8 +146,8 @@ def infer_document_metadata(document_data):
     }
 
 
+# Carica i JSON della cartella in un DataFrame unico
 def load_dataset_from_folder(folder_path: str | Path) -> pd.DataFrame:
-    """Carica tutti i JSON e produce un DataFrame coerente per MCP/RAG."""
     folder = Path(folder_path).expanduser().resolve()
     if not folder.exists():
         raise FileNotFoundError(f"La cartella '{folder}' non esiste.")
@@ -163,10 +161,7 @@ def load_dataset_from_folder(folder_path: str | Path) -> pd.DataFrame:
             with file_path.open("r", encoding="utf-8") as handle:
                 data = json.load(handle)
         except Exception as exc:
-            print(
-                f"[WARN] Impossibile leggere {file_path.name}: {exc}",
-                file=sys.stderr,
-            )
+            print(f"[WARN] {file_path.name}: {exc}", file=sys.stderr)
             continue
 
         document_data, annotations = get_document_payload(data)
@@ -199,6 +194,7 @@ def load_dataset_from_folder(folder_path: str | Path) -> pd.DataFrame:
             records.append(
                 {
                     "file": file_path.name,
+                    "split": _fold_for(file_path.name, CROSSVALFOLDS),
                     "doc_id": doc_id,
                     "id": annotation_id,
                     "chain": chain,
@@ -206,10 +202,10 @@ def load_dataset_from_folder(folder_path: str | Path) -> pd.DataFrame:
                     "parties": list(metadata["parties"]),
                     "year": metadata["year"],
                     "element": annotation_name,
-                    "type": _safe_list(attrs.get("T")),
-                    "schemes": _safe_list(attrs.get("S")),
-                    "sup": _safe_list(attrs.get("SUP")),
-                    "att": _safe_list(attrs.get("ATT")),
+                    "type": as_list(attrs.get("T")),
+                    "schemes": as_list(attrs.get("S")),
+                    "sup": as_list(attrs.get("SUP")),
+                    "att": as_list(attrs.get("ATT")),
                     "text": text,
                     "start": annotation.get("start"),
                     "end": annotation.get("end"),
@@ -218,7 +214,7 @@ def load_dataset_from_folder(folder_path: str | Path) -> pd.DataFrame:
             )
 
     columns = [
-        "file", "doc_id", "id", "chain", "judges", "parties", "year",
+        "file", "split", "doc_id", "id", "chain", "judges", "parties", "year",
         "element", "type", "schemes", "sup", "att", "text",
         "start", "end", "document_name",
     ]
@@ -234,28 +230,69 @@ def load_dataset_from_folder(folder_path: str | Path) -> pd.DataFrame:
 
 
 class _FallbackEmbeddingModel:
-    """Fallback generale"""
-
     def encode(self, texts):
         return np.ones((len(texts), 1), dtype=float)
 
 
-def build_vector_index(df):
-    """Costruisce l'indice vettoriale"""
+# Costruisce l'indice vettoriale con cache su disco
+def build_vector_index(df, cache_dir=None):
     docs = df["text"].fillna("").astype(str).tolist() if not df.empty else []
 
     if not docs:
         model = _FallbackEmbeddingModel()
         return model, docs, np.empty((0, 1), dtype=float), False
 
-    if SentenceTransformer is None:
+    if SentenceTransformer is None or os.getenv("DEMOSTHENES_SEMANTIC", "1") == "0":
         model = _FallbackEmbeddingModel()
         embeddings = model.encode(docs)
         return model, docs, embeddings, False
 
-    model = SentenceTransformer("all-MiniLM-L6-v2")
-    embeddings = np.asarray(model.encode(docs), dtype=float)
+    model_name = os.getenv("DEMOSTHENES_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+    try:
+        model = SentenceTransformer(model_name)
+        digest = hashlib.sha256(json.dumps(
+            {"version": 1, "model": model_name, "texts": docs},
+            ensure_ascii=False).encode("utf-8")).hexdigest()
+        cache = Path(cache_dir) / (digest + ".npy") if cache_dir else None
+        embeddings = None
+        if cache and cache.exists():
+            try:
+                saved = np.load(cache, allow_pickle=False)
+                if (saved.ndim == 2 and len(saved) == len(docs)
+                        and saved.shape[1] == model.get_sentence_embedding_dimension()
+                        and np.isfinite(saved).all()):
+                    embeddings = saved
+            except (OSError, ValueError):
+                pass
+        if embeddings is None:
+            embeddings = np.asarray(model.encode(docs), dtype=np.float32)
+            if cache:
+                temporary = None
+                try:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=cache.parent, suffix=".npy",
+                                                     delete=False) as handle:
+                        temporary = Path(handle.name)
+                        np.save(handle, embeddings, allow_pickle=False)
+                    temporary.replace(cache)
+                except OSError as exc:
+                    print(f"[WARN] Cache embedding: {exc}", file=sys.stderr)
+                finally:
+                    if temporary and temporary.exists():
+                        temporary.unlink()
+    except Exception as exc:
+        print(f"[WARN] Embedding non disponibili ({type(exc).__name__}); uso BM25.", file=sys.stderr)
+        model = _FallbackEmbeddingModel()
+        return model, docs, model.encode(docs), False
     return model, docs, embeddings, True
+
+
+def _document_view(df):
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["doc_id", "document_name", "judges", "parties", "year"])
+    return (df[["doc_id", "document_name", "judges", "parties", "year"]]
+            .groupby(["doc_id", "document_name"], dropna=False, sort=False)
+            .first().reset_index())
 
 
 def find_case_metadata(
@@ -263,21 +300,10 @@ def find_case_metadata(
     case_query: str,
     max_results: int = 5,
 ):
-    if df is None or df.empty:
-        return []
-
+    doc_df = _document_view(df)
     q = str(case_query or "").strip()
-    if not q:
+    if doc_df.empty or not q:
         return []
-
-    doc_df = (
-        df[
-            ["doc_id", "document_name", "judges", "parties", "year"]
-        ]
-        .groupby(["doc_id", "document_name"], dropna=False, sort=False)
-        .first()
-        .reset_index()
-    )
 
     doc_id = doc_df["doc_id"].astype(str)
     doc_name = doc_df["document_name"].astype(str)
@@ -305,28 +331,21 @@ def find_case_metadata(
     return []
 
 
-
-def _document_view(df):
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["doc_id", "document_name", "judges", "parties", "year"])
-    return (df[["doc_id", "document_name", "judges", "parties", "year"]]
-            .groupby(["doc_id", "document_name"], dropna=False, sort=False)
-            .first().reset_index())
-
-
+# Sentenze in cui compare il giudice indicato
 def find_cases_by_judge(df: pd.DataFrame, judge_query: str, max_results: int = 50) -> List[Dict[str, Any]]:
-    """Trova le sentenze in cui compare il giudice indicato."""
     docs = _document_view(df)
     q = str(judge_query or "").strip().casefold()
     if docs.empty or not q:
         return []
+
     def contains_judge(value: Any) -> bool:
-        return any(q in str(j).casefold() for j in _safe_list(value))
+        return any(q in str(j).casefold() for j in as_list(value))
+
     return docs[docs["judges"].apply(contains_judge)].head(max(1, min(max_results, 100))).to_dict(orient="records")
 
 
+# Cerca sentenze per argomento aggregando per documento
 def search_cases_by_topic(query, df, embedding_model, docs, embeddings, top_k):
-    """Cerca sentenze per argomento; aggrega le evidenze a livello di documento."""
     if df is None or df.empty or not docs:
         return []
     query_tokens = [t for t in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+", str(query).casefold()) if len(t) > 2]
@@ -355,11 +374,12 @@ def search_cases_by_topic(query, df, embedding_model, docs, embeddings, top_k):
         best = group.loc[group["_score"].idxmax()]
         rows.append({
             "doc_id": doc_id, "document_name": document_name,
-            "judges": _safe_list(best["judges"]), "parties": _safe_list(best["parties"]),
+            "judges": as_list(best["judges"]), "parties": as_list(best["parties"]),
             "year": best["year"], "score": float(best["_score"]), "evidence": str(best["text"]),
         })
     rows.sort(key=lambda x: x["score"], reverse=True)
     return rows[:max(1, min(top_k, 50))]
+
 
 def semantic_search(
     query: str,
@@ -397,55 +417,13 @@ def semantic_search(
     return [docs[int(i)] for i in top_indices if 0 <= int(i) < len(docs)]
 
 
-def legal_agent(query, df, embedding_model, docs, embeddings):
-    """
-    Router legacy mantenuto per compatibilità.
-    Per MCP il routing principale è nel modello Gemini + mcp_server.py.
-    """
-    query_lower = str(query or "").lower()
-    context = ""
-
-    if "premesse" in query_lower and "catena" in query_lower:
-        match = re.search(r"\bcatena\s+([A-Za-z]+)\b", query, re.IGNORECASE)
-        chain = match.group(1).upper() if match else None
-        if chain:
-            results = df[
-                (df["chain"].astype(str).str.upper() == chain)
-                & (df["element"].astype(str).str.lower() == "prem")
-            ]
-            context = "\n".join(results["text"].tolist())
-
-    elif "supportano" in query_lower or "attaccano" in query_lower:
-        id_match = re.search(r"\b[A-Za-z]+\d+\b", query)
-        if id_match:
-            target_id = id_match.group(0)
-            col = "sup" if "supportano" in query_lower else "att"
-            results = df[df[col].apply(lambda x: target_id in as_list(x))]
-            context = "\n".join(results["text"].tolist())
-
-    elif any(word in query_lower for word in ("giudice", "giudici", "parti", "anno")):
-        metadata = (
-            df[["doc_id", "document_name", "judges", "parties", "year"]]
-            .drop_duplicates(subset=["doc_id", "document_name"])
-            .to_dict(orient="records")
-        )
-        context = json.dumps(metadata, ensure_ascii=False, default=str)
-
-    else:
-        results = semantic_search(query, embedding_model, docs, embeddings)
-        context = "\n".join(results)
-
-    if not context.strip():
-        return "Non ho trovato informazioni rilevanti nel database per rispondere."
-
-    return context
-
-
+# Carica il dataset e prepara l'indice vettoriale
 def prepare_agent_data(dataset_folder=None):
-    """Carica il dataset e prepara l'indice per il server MCP."""
     if dataset_folder is None:
         dataset_folder = Path(__file__).resolve().parent / "demosthenes_updated_json"
 
     df = load_dataset_from_folder(dataset_folder)
-    embedding_model, docs, embeddings, semantic_enabled = build_vector_index(df)
+    cache_dir = Path(os.getenv("DEMOSTHENES_CACHE_DIR",
+                              str(Path(__file__).resolve().parent / ".rag_cache")))
+    embedding_model, docs, embeddings, semantic_enabled = build_vector_index(df, cache_dir)
     return df, embedding_model, docs, embeddings, semantic_enabled

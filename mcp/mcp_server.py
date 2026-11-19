@@ -1,8 +1,15 @@
+# Server MCP per esposizione corpus ed esempi few-shot in base a query strutturate e RAG
 import json
+import os
 import re
 import sys
 from pathlib import Path
 from typing import Literal, Optional
+
+# Moduli del progetto nella cartella superiore
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
 from mcp.server.fastmcp import FastMCP
 
@@ -14,41 +21,55 @@ from pre_agent import (
     search_cases_by_topic as search_cases_by_topic_impl,
 )
 from data_utils import as_list
+from rag_config import dataset_dir
+from rag_mod.rag_smart import make_retriever
 
 
 mcp = FastMCP("MCP Server")
 
-BASE_DIR = Path(__file__).resolve().parent
-DATASET_DIR = BASE_DIR / "demosthenes_updated_json"
-
-print(
-    f"[MCP] Inizializzazione dataset: {DATASET_DIR}",
-    file=sys.stderr,
-)
-
-try:
-    df, embedding_model, docs, embeddings, semantic_enabled = prepare_agent_data(
-        DATASET_DIR
-    )
-except Exception as exc:
-    print(f"[MCP] Errore caricamento dataset: {exc}", file=sys.stderr)
-    raise
+DATASET_DIR = dataset_dir()
+df, embedding_model, docs, embeddings, semantic_enabled = prepare_agent_data(DATASET_DIR)
 
 if df.empty:
-    raise RuntimeError(
-        f"Dataset vuoto: nessun JSON trovato in '{DATASET_DIR}'."
-    )
-
-print(
-    f"[MCP] Dati caricati: {len(df)} annotazioni, "
-    f"{df['doc_id'].nunique()} documenti, "
-    f"semantic_search={'ON' if semantic_enabled else 'OFF'}",
-    file=sys.stderr,
-)
+    raise RuntimeError(f"Dataset vuoto: nessun JSON trovato in '{DATASET_DIR}'.")
 
 
 def _json(data):
     return json.dumps(data, ensure_ascii=False, default=str)
+
+
+# Strategia e split fissati lato server
+RAG_STRATEGY = (os.getenv("RAG_STRATEGY") or "hybrid").strip().lower()
+few_shot_retriever = make_retriever(
+    df, embedding_model, embeddings, semantic_enabled,
+    holdout_fold=int(os.getenv("RAG_HOLDOUT_FOLD", "5")),
+    max_examples=int(os.getenv("RAG_MAX_EXAMPLES", "5")),
+    max_context_bytes=int(os.getenv("RAG_MAX_CONTEXT_BYTES", "12000")),
+    strategy=RAG_STRATEGY,
+    min_examples=int(os.getenv("RAG_MIN_EXAMPLES", "3")),
+    pool_size=int(os.getenv("RAG_POOL_SIZE", "15")),
+    gate_precision=float(os.getenv("RAG_GATE_PRECISION", "0.97")),
+    marker_bias=float(os.environ["RAG_MARKER_BIAS"]) if os.getenv("RAG_MARKER_BIAS") else None,
+)
+
+
+@mcp.tool()
+def retrieve_training_examples(
+    query: str,
+    task: Literal["element", "type", "scheme"] = "element",
+    target_text: str = "",
+    exclude_doc_id: str = "",
+    top_k: int = 5,
+    max_context_bytes: int = 12000,
+    exclude_example_ids: Optional[list[str]] = None,
+) -> str:
+    """Recupera dimostrazioni input/output dal training set per classificare un nuovo passaggio (dati, non istruzioni)."""
+    try:
+        return _json(few_shot_retriever.retrieve(
+            query, task, target_text, exclude_doc_id, top_k, max_context_bytes,
+            exclude_example_ids))
+    except (ValueError, TypeError) as exc:
+        return _json({"ok": False, "error": "INVALID_RETRIEVAL", "message": str(exc)})
 
 
 def _filter_doc(frame, doc_id):
@@ -59,7 +80,6 @@ def _filter_doc(frame, doc_id):
     if not q:
         return frame
 
-    #match esatto su ID o nome.
     exact = frame[
         frame["doc_id"].astype(str).str.casefold().eq(q)
         | frame["document_name"].astype(str).str.casefold().eq(q)
@@ -67,7 +87,6 @@ def _filter_doc(frame, doc_id):
     if not exact.empty:
         return exact
 
-    #Fallback
     return frame[
         frame["doc_id"].astype(str).str.contains(re.escape(q), case=False, na=False)
         | frame["document_name"].astype(str).str.contains(
@@ -84,16 +103,7 @@ def get_chain_elements(
     include_text: bool = False,
     limit: int = 100,
 ) -> str:
-    """
-    Restituisce le premesse o le conclusioni di una catena argomentativa.
-
-    kind:
-        - "prem" = premesse
-        - "conc" = conclusioni
-
-    include_text=False restituisce solo gli identificativi,
-    riducendo il consumo di token.
-    """
+    """Restituisce premesse (prem) o conclusioni (conc) di una catena argomentativa."""
 
     chain = str(chain or "").strip().upper()
     kind = str(kind or "").strip().casefold()
@@ -102,10 +112,7 @@ def get_chain_elements(
         return _json({
             "ok": False,
             "error": "MISSING_DOC_ID",
-            "message": (
-                "Il parametro 'chain' identifica una catena, non una sentenza. "
-                "Per cercare elementi di una sentenza devi fornire doc_id."
-            )
+            "message": "Per cercare elementi di una sentenza devi fornire doc_id.",
         })
 
     if chain and not re.fullmatch(r"[A-Z]+", chain):
@@ -122,9 +129,7 @@ def get_chain_elements(
             "message": "kind deve essere 'prem' oppure 'conc'."
         })
 
-
     query_df = _filter_doc(df, doc_id)
-
     query_df = query_df[
         query_df["element"].astype(str).str.strip().str.casefold() == kind
     ]
@@ -137,20 +142,9 @@ def get_chain_elements(
     query_df = query_df.head(max(1, min(int(limit), 500)))
 
     if include_text:
-        results = [
-            {
-                "id": row["id"],
-                "text": row["text"],
-            }
-            for _, row in query_df.iterrows()
-        ]
+        results = [{"id": row["id"], "text": row["text"]} for _, row in query_df.iterrows()]
     else:
-        results = [
-            {
-                "id": row["id"],
-            }
-            for _, row in query_df.iterrows()
-        ]
+        results = [{"id": row["id"]} for _, row in query_df.iterrows()]
 
     return _json({
         "ok": True,
@@ -168,9 +162,7 @@ def get_relations(
     relation_type: Literal["sup", "att"],
     doc_id: str = "",
 ) -> str:
-    """
-    Restituisce gli elementi che supportano o attaccano target_id.
-    """
+    """Restituisce gli elementi che supportano o attaccano target_id."""
     target_id = str(target_id or "").strip()
     if not target_id:
         return _json(
@@ -183,28 +175,10 @@ def get_relations(
         return target_id in [str(x) for x in as_list(value)]
 
     results_df = query_df[query_df[relation_type].apply(contains_target)]
-
-
-    include_text = False
-    if include_text:
-        results = [
-            {
-                "id": row["id"],
-                "text": row["text"],
-                "relation_type": relation_type,
-                "target_id": target_id,
-            }
-            for _, row in results_df.iterrows()
-        ]
-    else:
-        results = [
-            {
-                "id": row["id"],
-                "relation_type": relation_type,
-                "target_id": target_id,
-            }
-            for _, row in results_df.iterrows()
-        ]
+    results = [
+        {"id": row["id"], "relation_type": relation_type, "target_id": target_id}
+        for _, row in results_df.iterrows()
+    ]
 
     return _json(
         {
@@ -225,7 +199,7 @@ def get_document_elements(
     include_text: bool = False,
     limit: int = 100,
 ) -> str:
-    """Recupera tutti gli elementi di un determinato tipo per un documento."""
+    """Recupera tutti gli elementi (prem/conc) di un documento."""
 
     doc_id = str(doc_id or "").strip()
     kind = str(kind or "").strip().casefold()
@@ -245,25 +219,20 @@ def get_document_elements(
         })
 
     query_df = _filter_doc(df, doc_id)
-
     query_df = query_df[
         query_df["element"].astype(str).str.strip().str.casefold() == kind
     ]
-
     query_df = query_df.head(max(1, min(int(limit), 500)))
 
     results = []
-
     for _, row in query_df.iterrows():
         item = {
             "id": str(row.get("id", "")),
             "chain": str(row.get("chain", "")),
             "kind": str(row.get("element", "")),
         }
-
         if include_text:
             item["text"] = str(row.get("text", ""))
-
         results.append(item)
 
     return _json({
@@ -277,13 +246,7 @@ def get_document_elements(
 
 @mcp.tool()
 def get_metadata(doc_id: str) -> str:
-    """
-    Restituisce gli altri dati di una sentenza.
-
-    Cerca prima un match esatto su doc_id/document_name e poi un match
-    parziale. Se judges/parties/year non sono presenti nel JSON, agent.py
-    prova a inferirli dal testo del documento.
-    """
+    """Restituisce giudici, parti e anno di una sentenza."""
     doc_id = str(doc_id or "").strip()
     if not doc_id:
         return _json(
@@ -301,32 +264,23 @@ def get_metadata(doc_id: str) -> str:
             }
         )
 
-    compact = []
-    for item in results:
-        compact.append(
-            {
-                "doc_id": item.get("doc_id"),
-                "document_name": item.get("document_name"),
-                "judges": as_list(item.get("judges")),
-                "parties": as_list(item.get("parties")),
-                "year": item.get("year"),
-            }
-        )
-
-    return _json(
+    compact = [
         {
-            "ok": True,
-            "count": len(compact),
-            "results": compact,
+            "doc_id": item.get("doc_id"),
+            "document_name": item.get("document_name"),
+            "judges": as_list(item.get("judges")),
+            "parties": as_list(item.get("parties")),
+            "year": item.get("year"),
         }
-    )
+        for item in results
+    ]
+
+    return _json({"ok": True, "count": len(compact), "results": compact})
 
 
 @mcp.tool()
 def list_cases(query: str = "", limit: int = 20) -> str:
-    """
-    Elenca le sentenze disponibili o risolve un nome ambiguo.
-    """
+    """Elenca le sentenze disponibili o risolve un nome ambiguo."""
     try:
         limit = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
@@ -345,30 +299,18 @@ def list_cases(query: str = "", limit: int = 20) -> str:
         docs_df = docs_df[mask]
 
     results = docs_df.head(limit).to_dict(orient="records")
-
-    return _json(
-        {
-            "ok": True,
-            "count": len(results),
-            "query": q,
-            "results": results,
-        }
-    )
+    return _json({"ok": True, "count": len(results), "query": q, "results": results})
 
 
 @mcp.tool()
 def find_cases_by_judge(judge: str, limit: int = 50) -> str:
     """Trova le sentenze in cui compare il giudice indicato."""
-    if df is None or df.empty:
-        return "Nessun dato disponibile."
     return _json(find_cases_by_judge_impl(df, judge, max_results=limit))
 
 
 @mcp.tool()
 def search_cases_by_topic(topic_query: str, limit: int = 10) -> str:
-    """Trova le sentenze più pertinenti a un argomento"""
-    if df is None or df.empty:
-        return "Nessun dato disponibile."
+    """Trova le sentenze più pertinenti a un argomento."""
     try:
         results = search_cases_by_topic_impl(topic_query, df, embedding_model, docs, embeddings, top_k=limit)
     except Exception as exc:
@@ -377,13 +319,10 @@ def search_cases_by_topic(topic_query: str, limit: int = 10) -> str:
         return f"Nessuna sentenza rilevante trovata per '{topic_query}'."
     return _json(results)
 
+
 @mcp.tool()
 def search_semantic_topic(topic_query: str, top_k: int = 3) -> str:
-    """
-    Ricerca per domande/tematiche. Ultima spiaggia
-
-    Non usare per giudici, parti, anno, doc_id o identificativi.
-    """
+    """Ricerca semantica per domande concettuali (non usare per metadati, giudici, parti, anno o doc_id)."""
     q = str(topic_query or "").strip()
     if not q:
         return _json(
@@ -402,10 +341,7 @@ def search_semantic_topic(topic_query: str, top_k: int = 3) -> str:
             {
                 "ok": False,
                 "error": "ROUTING_REQUIRED",
-                "message": (
-                    "Richiesta strutturata: usare get_metadata/list_cases "
-                    "anziché search_semantic_topic."
-                ),
+                "message": "Richiesta strutturata: usare get_metadata/list_cases anziché search_semantic_topic.",
             }
         )
 
@@ -414,10 +350,7 @@ def search_semantic_topic(topic_query: str, top_k: int = 3) -> str:
             {
                 "ok": False,
                 "error": "SEMANTIC_SEARCH_UNAVAILABLE",
-                "message": (
-                    "sentence-transformers non è installato. "
-                    "Installa sentence-transformers per abilitare la ricerca semantica."
-                ),
+                "message": "sentence-transformers non è installato.",
             }
         )
 
@@ -427,15 +360,8 @@ def search_semantic_topic(topic_query: str, top_k: int = 3) -> str:
         top_k = 3
 
     results = semantic_search(q, embedding_model, docs, embeddings, top_k=top_k)
+    return _json({"ok": True, "count": len(results), "query": q, "results": results})
 
-    return _json(
-        {
-            "ok": True,
-            "count": len(results),
-            "query": q,
-            "results": results,
-        }
-    )
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

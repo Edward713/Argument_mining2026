@@ -1,1 +1,6 @@
-"config.env" 
+config.env
+.venv/
+.rag_cache/
+__pycache__/
+*.py[cod]
+requirements-rag.txt
