@@ -4,32 +4,151 @@ import re
 import numpy as np
 
 
-# Markers e peso per ogni label di scheme
-SCHEME_MARKERS = {
-    "Rule": (1.2, [r"Article \d+", r"Treaty", r"Regulation", r"Directive",
-                   r"provides that", r"shall be", r"prohibited", r"laid down",
-                   r"\bTFEU\b", r"\bEC\b", r"Regulation No", r"under Article",
-                   r"Rules of Procedure", r"Statute of the Court"]),
-    "Prec": (1.4, [r"Case [C\-T]\-?\d+", r"ECR", r"settled case-law",
-                   r"consistent case-law", r"The Court has held that",
-                   r"v Commission", r"paragraph \d+"]),
-    "Itpr": (1.1, [r"It follows that", r"deduces from this", r"In light of",
-                   r"consequently", r"purpose of that", r"undermined if"]),
-    "Princ": (1.3, [r"general .* principle of", r"fundamental requirement of",
-                    r"equal treatment", r"legal certainty",
-                    r"legitimate expectation"]),
-    "Class": (1.2, [r"(?:first|second|third) condition", r"criteria required",
-                    r"distinct areas", r"directly concerned",
-                    r"individually concerned",
-                    r"there must be an intervention", r"intervention must be",
-                    r"must distort or threaten"]),
-    "Aut": (1.4, [r"Advocate General", r"(?:his|her) Opinion",
-                  r"points? \d+ of (?:his|her)"]),
+# Markers per type: riferimenti al caso concreto (fatti) contro norme, precedenti e AG (diritto)
+TYPE_MARKERS = {
+    "Caso": (1.3, [r"judgment under appeal", r"decision at issue", r"contested decision",
+                   r"measure at issue", r"the appellant", r"the applicant", r"present case",
+                   r"(?:General Court|Court of First Instance)\s+(?:held|found|stated|considered"
+                   r"|concluded|noted|observed|emphasised|rejected|erred|did not|was|correctly"
+                   r"|rightly)",
+                   r"Commission\s+(?:relied|found|took|adopted|stated|considered|concluded|argued)",
+                   r"submits|contends|claims|argues|maintains|alleg"]),
+    "Tribunale": (1.0, [r"General Court", r"Court of First Instance"]),
+    "Norma": (1.0, [r"Article \d+", r"\bTFEU\b", r"\bTreat(?:y|ies)\b", r"Regulation",
+                    r"Directive"]),
+    "Precedente": (1.2, [r"Case [C\-T]\-?\d+", r"\b[CT]-\d+/\d+", r"EU:C:\d{4}", r"\bECR\b",
+                         r"case-law", r"the Court has (?:held|ruled|stated)",
+                         r"judgment of \d{1,2} \w+ \d{4}"]),
+    "AG": (1.2, [r"Advocate General"]),
+    "Regola": (0.8, [r"\bmust\b", r"\bshall\b", r"it is necessary", r"concept of",
+                     r"within the meaning of"]),
 }
-MARKERS = {"scheme": SCHEME_MARKERS}
+# Marcatori ripuliti per scheme (alta precisione su Aut/Rule/Prec)
+SCHEME_MARKERS_V2 = {
+    "Rule": (1.4, [
+        r"\bArticles?\s+\d+",
+        r"\b(?:EC|FEU|ECSC|EEC)\s+Treaty\b",
+        r"\bTreaty\b",
+        r"\bRegulations?\s+(?:\([A-Z,]+\)\s+)?No\.?\s*\d+",
+        r"\bRegulation\s+\d+/\d+",
+        r"\bthat\s+regulation\b",
+        r"\bDirective\s+\d+/\d+",
+        r"\bTFEU\b",
+        r"\b\d+(?:\(\d+\))?\s+EC\b",
+        r"\b\d+(?:\([a-z0-9]+\))?\s+CS\b",
+        r"\bRules of Procedure\b",
+        r"\bStatute of the Court\b",
+        r"\bSteel Aid Code\b",
+        r"\bunder Article\b",
+        r"\brecital\s+\d+\b",
+    ]),
+    "Prec": (1.4, [
+        r"\bCase\s+[CT]-?\d+/\d+",
+        r"\bJoined Cases\s+[CT]-?\d+/\d+",
+        r"\b[CT]-\d+/\d+\b",
+        r"\bEU:[CT]:\d{4}:\d+\b",
+        r"\bECR\b",
+        r"\b(?:settled|consistent|established|well-established)\s+case-law\b",
+        r"\bfrom\s+(?:the\s+(?:Court[’']s\s+)?|that\s+)case-law\b",
+        r"\baccording\s+to\s+(?:the\s+)?case-law\b",
+        r"\b(?:the\s+Court|Court\s+of\s+Justice)\s+has\s+(?:consistently|repeatedly|already|also|previously|expressly|merely)?\s*(?:held|ruled|stated|found|pointed out|observed|acknowledged|emphasised|recalled)\b",
+        r"\b(?:judgment|order)\s+of\s+\d{1,2}\s+[A-Z][a-z]+\s+\d{4}\b",
+        r"\bv\s+(?:Commission|Council|Parliament|Germany|France|Italy|Spain|Belgium|Portugal|Ireland|Greece|Netherlands|United Kingdom)\b",
+        r"\bin\s+that\s+judgment\b",
+        r"\bparagraphs?\s+\d+(?:\s*(?:to|and)\s*\d+)?\s+of\s+that\s+judgment\b",
+        r"\bsee(?:,\s*(?:inter alia|in particular|to that effect|also))?,\s*(?:judgment|order|Case|Joined Cases)",
+    ]),
+    "Aut": (1.5, [
+        r"points?\s+\d+(?:\s*(?:,|and|to)\s*\d+)*\s+of\s+(?:his|her)\s+Opinion",
+        r"(?:as|which)\s+(?:also\s+)?(?:the\s+)?Advocate General\s+(?:has\s+)?(?:observed|noted|stated|pointed out|argues|explained|emphasised|found|indicated|considered)",
+        r"(?:observed|noted|stated|pointed out|explained|emphasised)\s*(?:,\s*in\s+(?:essence|substance)\s*,)?\s+by\s+the\s+Advocate General",
+        r"Advocate General\s+(?:observed|noted|stated|pointed out|argues|explained|emphasised)",
+    ]),
+    "Class": (1.1, [
+        r"there must be an intervention",
+        r"intervention must be",
+        r"must distort or threaten",
+        r"within the meaning of that provision it is necessary",
+        r"in order for .{1,40} to be (?:classified|categorised|regarded) as",
+        r"constitutes? (?:State aid|an economic activity|a selective advantage)",
+        r"four conditions",
+        r"cumulative conditions",
+    ]),
+    "Princ": (0.9, [
+        r"in the light of the principles? of",
+        r"principle of (?:proportionality|equal treatment|legal certainty|protection of legitimate expectations|sound administration)",
+    ]),
+}
 
-# Normalizza trattini presenti nelle sentenze
+
+TYPE_PROMPT_CUES = {
+    "Riporto_Tribunale": [
+        r"(?:General Court|Court of First Instance).{0,60}(?:held|found|stated|considered|concluded|noted|observed|emphasised|pointed out|recalled|rejected|erred|dismissed|took the view|did not err|was entitled|rightly|correctly)",
+        r"(?:judgment|order)\s+under\s+appeal",
+    ],
+    "Caso_Commissione_Parti": TYPE_MARKERS["Caso"][1],
+    "Norma_UE": SCHEME_MARKERS_V2["Rule"][1],
+    "Precedente_Corte": SCHEME_MARKERS_V2["Prec"][1],
+    "Avvocato_Generale": [r"\bAdvocate General\b", r"\b(?:his|her) Opinion\b"],
+}
+
 _HYPHENS = re.compile("[‐-―]")
+
+
+def _compile_union(patterns):
+    return re.compile("|".join("(?:%s)" % p for p in patterns), re.IGNORECASE)
+
+
+_SCHEME_V2_COMPILED = {k: _compile_union(v[1]) for k, v in SCHEME_MARKERS_V2.items()}
+_TYPE_PROMPT_COMPILED = {k: _compile_union(v) for k, v in TYPE_PROMPT_CUES.items()}
+
+_VETO_AUT = re.compile(r"\bAdvocate General\b|\b(?:his|her) Opinion\b", re.IGNORECASE)
+_VETO_RULE = re.compile(
+    r"\bArticles?\b|\bTreat(?:y|ies)\b|\bRegulations?\b|\bDirectives?\b|\bTFEU\b"
+    r"|\bEC\b|\bCS\b|\bStatute\b|\bRules of Procedure\b|\bCode\b|\blegislative\b|\bprovisions?\b",
+    re.IGNORECASE,
+)
+_VETO_PREC = re.compile(
+    r"case-law|\bCase\s+[CT]|\bJoined Cases\b|\b[CT]-\d+/\d+\b|\bEU:[CT]:|\bECR\b"
+    r"|\bjudgment\s+(?:of|in)\b|\bthat\s+judgment\b|\border\s+of\b|\bv\s+[A-Z]"
+    r"|\bCourt\s+has\s+|\bCourt\s+(?:held|ruled|stated|found|pointed|recalled)\b|\bsee,",
+    re.IGNORECASE,
+)
+
+
+def detect_prompt_cues(task, text):
+    clean = _HYPHENS.sub("-", str(text))
+    if task == "scheme":
+        return [name for name, rx in _SCHEME_V2_COMPILED.items() if rx.search(clean)]
+    if task == "type":
+        return [name for name, rx in _TYPE_PROMPT_COMPILED.items() if rx.search(clean)]
+    return []
+
+ #verifica/integra solo Aut, Rule, Prec con evidenza esplicita
+def apply_scheme_guardrail(text, labels, allowed_labels):
+    clean = _HYPHENS.sub("-", str(text))
+    allowed = set(allowed_labels)
+    before = sorted(set(labels) & allowed)
+    result = set(before)
+
+    if "Aut" in result and not _VETO_AUT.search(clean):
+        result.discard("Aut")
+    if "Aut" in allowed and _SCHEME_V2_COMPILED["Aut"].search(clean):
+        result.add("Aut")
+
+    if "Rule" in allowed and _SCHEME_V2_COMPILED["Rule"].search(clean):
+        result.add("Rule")
+    if "Rule" in result and not _VETO_RULE.search(clean):
+        result.discard("Rule")
+
+    if "Prec" in result and not _VETO_PREC.search(clean):
+        result.discard("Prec")
+
+    if not result and "Itpr" in allowed:
+        result.add("Itpr")
+
+    after = sorted(result)
+    return after, {"applied": after != before, "before": before, "after": after}
 
 
 class MarkerIndex:

@@ -7,7 +7,7 @@ from collections import Counter
 
 import numpy as np
 
-from rag_mod.rag_markers import MARKERS, MarkerIndex
+from rag_mod.rag_markers import SCHEME_MARKERS_V2, TYPE_MARKERS, MarkerIndex
 
 
 TASK_COLUMNS = {"element": "element", "type": "type", "scheme": "schemes"}
@@ -31,14 +31,18 @@ class FewShotRetriever:
 
     def __init__(self, df, model=None, embeddings=None, semantic_enabled=False,
                  holdout_fold=5, max_examples=5, max_context_bytes=12000,
-                 query_cache=None, marker_bias=0.0):
+                 query_cache=None, marker_bias=0.0, type_markers=False,
+                 min_label_support=0):
         if holdout_fold not in range(1, 6):
             raise ValueError("holdout_fold deve essere tra 1 e 5.")
         if max_examples < 1 or max_context_bytes < 512:
             raise ValueError("Budget RAG non valido.")
         if not 0 <= marker_bias <= 5:
             raise ValueError("marker_bias deve essere tra 0 e 5.")
+        if min_label_support < 0:
+            raise ValueError("min_label_support non può essere negativo.")
         self.marker_bias = float(marker_bias)
+        self.min_label_support = int(min_label_support)
         self.holdout_fold = holdout_fold
         self.max_examples = min(max_examples, 10)
         self.max_context_bytes = min(max_context_bytes, 48000)
@@ -62,7 +66,8 @@ class FewShotRetriever:
         self._markers = {}
         if self.marker_bias:
             texts = [r["text"] for r in self.rows]
-            self._markers = {task: MarkerIndex(table, texts) for task, table in MARKERS.items()}
+            tables = {"scheme": SCHEME_MARKERS_V2, **({"type": TYPE_MARKERS} if type_markers else {})}
+            self._markers = {task: MarkerIndex(table, texts) for task, table in tables.items()}
 
     # Chiavi ed etichette precalcolate per riga
     def _build_filters(self):
@@ -157,7 +162,7 @@ class FewShotRetriever:
         hits = eligible[scores[eligible] > 0]
         return hits[np.lexsort((hits, -scores[hits]))][:50].tolist()
 
-    # Fusione RRF tra ranking lessicale ed eventuale ranking dense
+    # Fusione 
     def _candidates(self, query, eligible, vector=None, task=None, target=None):
         rankings = [self._ranking(eligible, self._lexical_scores(query))]
         backend, warning = "bm25", None
@@ -247,8 +252,16 @@ class FewShotRetriever:
         examples, extra, selection_warning = self._select(
             query, task, candidates, fused, top_k, budget)
         warning = "; ".join(w for w in (warning, selection_warning) if w) or None
-        present = self._label_matrix[task][eligible].any(axis=0)
-        labels = [name for name, found in zip(self._label_names[task], present) if found]
+        counts = self._label_matrix[task][eligible].sum(axis=0)
+        min_support = max(1, self.min_label_support)
+        labels = [name for name, n in zip(self._label_names[task], counts) if n >= min_support]
+        if self.min_label_support and task != "element":
+            allowed_set = set(labels)
+            for example in examples:
+                filtered = [x for x in example["output"] if x in allowed_set]
+                if not filtered and "Itpr" in allowed_set:
+                    filtered = ["Itpr"]
+                example["output"] = filtered or example["output"]
         return {
             "ok": True, "task": task, "backend": backend,
             "holdout_fold": self.holdout_fold, "count": len(examples),

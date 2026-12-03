@@ -4,9 +4,9 @@ import math
 from rag_mod.rag_few_shot import FewShotRetriever, json_bytes, normalized
 
 
-STRATEGIES = ("hybrid", "adaptive", "cascade")
+STRATEGIES = ("hybrid", "cascade")
 DEFAULT_MARKER_BIAS = 0.7
-SINGLE_PASS = ("adaptive", "cascade")
+SINGLE_PASS = ("cascade",)
 
 
 # Limite inferiore al 95% (margine per capire se label è affidabile sul training set)
@@ -19,17 +19,23 @@ def precision_lower_bound(correct, cases, z=1.645):
     return (centre - spread) / (1 + z * z / cases)
 
 
-# Strategia con meno esempi se i primi sono d'accordo, altrimenti più esempi
-class AdaptiveRetriever(FewShotRetriever):
-    strategy = "adaptive"
+# Selezione adattiva + gate basato sull'affidabilità sul training set (skip LLM)
+class CascadeRetriever(FewShotRetriever):
+    strategy = "cascade"
 
     def __init__(self, df, *args, min_examples=3, pool_size=15,
-                 agreement_window=None, **kwargs):
+                 gate_neighbours=3, gate_precision=0.92, gate_support=10, **kwargs):
         if min_examples < 1 or not 2 <= pool_size <= 25:
-            raise ValueError("min_examples >= 1 e pool_size tra 2 e 15.")
+            raise ValueError("min_examples >= 1 e pool_size tra 2 e 25.")
+        if gate_neighbours < 2 or not 0.5 <= gate_precision <= 1 or gate_support < 1:
+            raise ValueError("gate_neighbours >= 2, gate_precision tra 0.5 e 1, "
+                             "gate_support >= 1.")
         self.min_examples = min_examples
         self.pool_size = pool_size
-        self.agreement_window = agreement_window
+        self.gate_neighbours = gate_neighbours
+        self.gate_precision = gate_precision
+        self.gate_support = gate_support
+        self._reliability = {}
         super().__init__(df, *args, **kwargs)
 
     # Primi candidati in ordine di ranking
@@ -69,9 +75,8 @@ class AdaptiveRetriever(FewShotRetriever):
 
         k_min = min(self.min_examples, top_k)
         fill(k_min)
-        window = top_k if self.agreement_window is None else self.agreement_window
         neighbourhood = picked + [i for i in pool if i not in done][
-            :max(0, window - len(picked))]
+            :max(0, top_k - len(picked))]
         agreement = len({labels[i] for i in neighbourhood}) <= 1
         if not agreement and len(picked) < top_k:
             # Riserva fino a 2 slot per etichette non ancora presenti
@@ -84,26 +89,6 @@ class AdaptiveRetriever(FewShotRetriever):
         info = {"candidates": len(pool),
                 "adaptive": {"min": k_min, "max": top_k, "agreement": agreement}}
         return examples, info
-
-    def _select(self, query, task, candidates, fused, top_k, budget):
-        examples, info = self._select_adaptive(task, candidates, fused, top_k, budget)
-        return examples, info, None
-
-
-# gate basato sull'affidabilità sul training set (skip LLM)
-class CascadeRetriever(AdaptiveRetriever):
-    strategy = "cascade"
-
-    def __init__(self, df, *args, gate_neighbours=3, gate_precision=0.92,
-                 gate_support=10, **kwargs):
-        if gate_neighbours < 2 or not 0.5 <= gate_precision <= 1 or gate_support < 1:
-            raise ValueError("gate_neighbours >= 2, gate_precision tra 0.5 e 1, "
-                             "gate_support >= 1.")
-        self.gate_neighbours = gate_neighbours
-        self.gate_precision = gate_precision
-        self.gate_support = gate_support
-        self._reliability = {}
-        super().__init__(df, *args, **kwargs)
 
     # Etichetta condivisa dai vicini più prossimi, oppure None
     def _unanimous(self, task, candidates):
@@ -146,10 +131,9 @@ class CascadeRetriever(AdaptiveRetriever):
         return gate
 
     def _select(self, query, task, candidates, fused, top_k, budget):
-        examples, info, warning = super()._select(
-            query, task, candidates, fused, top_k, budget)
+        examples, info = self._select_adaptive(task, candidates, fused, top_k, budget)
         info["_unanimous"] = self._unanimous(task, candidates)
-        return examples, info, warning
+        return examples, info, None
 
     def retrieve(self, query, task="element", target_text="", exclude_doc_id="",
                  top_k=5, max_context_bytes=12000, exclude_example_ids=None):
@@ -167,19 +151,15 @@ class CascadeRetriever(AdaptiveRetriever):
 
 # retriever per la strategia richiesta
 def make_retriever(df, *args, strategy="hybrid", min_examples=3, pool_size=15,
-                   agreement_window=None, gate_neighbours=3, gate_precision=0.92,
+                   gate_neighbours=3, gate_precision=0.92,
                    gate_support=10, marker_bias=None, **kwargs):
     if strategy not in STRATEGIES:
-        raise ValueError("strategy deve essere hybrid, adaptive oppure cascade.")
+        raise ValueError("strategy deve essere hybrid oppure cascade.")
     if marker_bias is None:
         marker_bias = DEFAULT_MARKER_BIAS if strategy == "cascade" else 0.0
     kwargs["marker_bias"] = marker_bias
     if strategy == "hybrid":
         return FewShotRetriever(df, *args, **kwargs)
-    adaptive = {"min_examples": min_examples, "pool_size": pool_size,
-                "agreement_window": agreement_window}
-    if strategy == "adaptive":
-        return AdaptiveRetriever(df, *args, **adaptive, **kwargs)
-    return CascadeRetriever(df, *args, **adaptive, gate_neighbours=gate_neighbours,
-                            gate_precision=gate_precision, gate_support=gate_support,
-                            **kwargs)
+    return CascadeRetriever(df, *args, min_examples=min_examples, pool_size=pool_size,
+                            gate_neighbours=gate_neighbours, gate_precision=gate_precision,
+                            gate_support=gate_support, **kwargs)

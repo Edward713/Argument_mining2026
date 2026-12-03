@@ -1,4 +1,4 @@
-# Confronta i metodi RAG (base, try1, try2, mod1) con prove offline(proxy) o chiamando Gemini(llm)
+# Confronta i metodi RAG (base, mod1_regex, mod2) con prove offline(proxy) o chiamando Gemini(llm)
 import argparse
 import asyncio
 import json
@@ -20,12 +20,22 @@ SEED = 13
 MAX_EXAMPLES = 5
 MIN_EXAMPLES = 3
 CONTEXT_BYTES = 12000
+OFF = {"codebook": False, "type_markers": False,
+       "min_label_support": 0, "prompt_v2": False, "scheme_guardrail": False}
 ARMS = {
-    "base": {"strategy": "hybrid", "compact": False, "gate": False, "markers": False},
-    "try1": {"strategy": "adaptive", "compact": True, "gate": False, "markers": False},
-    "try2": {"strategy": "adaptive", "compact": True, "gate": False, "markers": True},
-    "mod1": {"strategy": "cascade", "compact": True, "gate": True, "markers": True},
+    "base": {"strategy": "hybrid", "compact": False, "gate": False, "markers": False, **OFF},
+    # mod1 con regex type nel retrieval + definizioni etichette per type
+    "mod1_regex": {**OFF, "strategy": "cascade", "compact": True, "gate": True, "markers": True,
+                   "codebook": ["type"], "type_markers": True},
+    # mod2: codebook v2 (type+scheme senza Tele), cue/rank/detected_cues, soft guardrail scheme
+    "mod2": {"strategy": "cascade", "compact": True, "gate": True, "markers": True,
+             "codebook": ["type", "scheme"], "type_markers": True,
+             "min_label_support": 5,
+             "prompt_v2": True, "scheme_guardrail": True},
 }
+
+def arm_config(arm):
+    return {k: v for k, v in ARMS[arm].items() if k not in OFF or v}
 
 
 # Estrae le etichette reali di un passaggio per il compito scelto
@@ -79,23 +89,13 @@ def load_corpus():
     return df, model, embeddings, semantic
 
 
-# Sceglie i passaggi di test da valutare nei fold indicati (opzionalmente bilanciati per classe)
-def select_targets(df, task, folds, limit, seed, balanced):
+# Sceglie i passaggi di test da valutare nei fold indicati
+def select_targets(df, task, folds, limit, seed):
     rows = [row for row in df.to_dict(orient="records")
             if row["split"] in folds and row["element"] in ("prem", "conc")
             and str(row["text"]).strip() and gold_labels(row, task)]
     rows.sort(key=lambda row: (row["file"], str(row["id"])))
     random.Random(seed).shuffle(rows)
-    if limit and balanced:
-        groups = defaultdict(list)
-        for row in rows:
-            groups[tuple(gold_labels(row, task))].append(row)
-        queues = sorted(groups.values(), key=len)
-        rows = []
-        while any(queues) and len(rows) < limit:
-            for queue in queues:
-                if queue and len(rows) < limit:
-                    rows.append(queue.pop(0))
     return rows[:limit] if limit else rows
 
 
@@ -110,7 +110,9 @@ class Retrievers:
     # Restituisce (o crea al momento) il retriever per un fold e un braccio
     def get(self, fold, arm):
         strategy, markers = ARMS[arm]["strategy"], ARMS[arm]["markers"]
-        key = (fold, strategy, markers)
+        type_markers = ARMS[arm]["type_markers"] and markers
+        min_support = ARMS[arm]["min_label_support"]
+        key = (fold, strategy, markers, type_markers, min_support)
         if key not in self.cache:
             self.cache[key] = make_retriever(
                 self.df, self.model, self.embeddings, self.semantic, holdout_fold=fold,
@@ -118,7 +120,8 @@ class Retrievers:
                 strategy=strategy, min_examples=MIN_EXAMPLES,
                 pool_size=self.args.candidates, gate_precision=self.args.gate_precision,
                 marker_bias=self.args.marker_bias if markers else 0.0,
-                query_cache=self.query_cache)
+                query_cache=self.query_cache, type_markers=type_markers,
+                min_label_support=min_support)
         return self.cache[key]
 
 
@@ -129,7 +132,7 @@ def run_proxy(args):
     arms = list(args.arms or ARMS)
     rows_out = []
     for task in args.tasks:
-        targets = select_targets(df, task, args.folds, args.limit, SEED, False)
+        targets = select_targets(df, task, args.folds, args.limit, SEED)
         for arm in arms:
             if ARMS[arm]["gate"]:
                 for fold in sorted({int(row["split"]) for row in targets}):
@@ -161,7 +164,8 @@ def run_proxy(args):
                 else:
                     sizes.append(len(outputs))
                     sent.append(json_bytes(render_demonstrations(
-                        result["examples"], ARMS[arm]["compact"])[0]))
+                        result["examples"], ARMS[arm]["compact"],
+                        include_rank=ARMS[arm]["prompt_v2"])[0]))
             if not targets:
                 continue
             adaptive = ARMS[arm]["strategy"] != "hybrid"
@@ -223,13 +227,17 @@ async def classify_all(args, client, model_name, retrievers, jobs, done):
                     result = await classify_with_rag(
                         client, local_retrieve(retrievers.get(int(row["split"]), arm)),
                         model_name, row["text"], task=task,
-                        exclude_doc_id=row["file"], max_searches=1,
+                        exclude_doc_id=row["file"],
                         top_k=MAX_EXAMPLES, max_context_bytes=CONTEXT_BYTES,
-                        compact=ARMS[arm]["compact"], use_gate=ARMS[arm]["gate"])
+                        compact=ARMS[arm]["compact"], use_gate=ARMS[arm]["gate"],
+                        codebook=ARMS[arm]["codebook"],
+                        prompt_v2=ARMS[arm]["prompt_v2"],
+                        scheme_guardrail=ARMS[arm]["scheme_guardrail"])
                     usage = result["metrics"]["token_usage"] or {}
                     if result["decided_by"] == "gate":
                         usage = {"prompt_token_count": 0, "candidates_token_count": 0,
                                  "total_token_count": 0}
+                    retrieved = compact_retrieved(result.get("examples") or [])
                     record.update({
                         "status": result["status"], "labels": result["labels"],
                         "decided_by": result["decided_by"],
@@ -241,14 +249,28 @@ async def classify_all(args, client, model_name, retrievers, jobs, done):
                         "output_tokens": usage.get("candidates_token_count"),
                         "total_tokens": usage.get("total_token_count"),
                         "backend": (result["retrievals"] or [{}])[0].get("backend"),
+                        "retrieved": retrieved,
+                        "used_example_ids": result.get("used_example_ids") or [],
+                        "explanation": result.get("explanation") or "",
+                        "gate": result.get("gate"),
+                        "guardrail": result.get("guardrail"),
+                        "gold_in_examples": gold_coverage(record["gold"], retrieved, task),
                         "error": None})
                     break
                 except Exception as exc:
                     record.update({"status": "error", "labels": [],
                                    "error": f"{type(exc).__name__}: {exc}"[:300]})
                     if isinstance(exc, ValueError) or attempt == args.retries:
+                        print(f"[error] {task} {key} -> {type(exc).__name__}: {exc}"[:160],
+                              file=sys.stderr, flush=True)
                         break
-                    await asyncio.sleep(args.retry_wait * 2 ** attempt)
+                    is_429 = "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)
+                    wait = ((15.0 * (attempt + 1)) if is_429 else (args.retry_wait * 2 ** attempt))
+                    wait += random.uniform(0, 1.5)
+                    print(f"[retry {attempt + 1}/{args.retries}] {task} {key} -> "
+                          f"{type(exc).__name__} (attesa {wait:.1f}s)",
+                          file=sys.stderr, flush=True)
+                    await asyncio.sleep(wait)
             record["elapsed_s"] = round(time.perf_counter() - started, 3)
         with args.output.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -264,17 +286,18 @@ async def classify_all(args, client, model_name, retrievers, jobs, done):
 # Prepara i test mancanti, li manda a Gemini e stampa la tabella finale
 def run_llm(args):
     from google import genai
+    from google.genai import types
     from rag_config import GEMINI_API_KEY, MODEL_NAME
     if not GEMINI_API_KEY:
         raise SystemExit("GEMINI_API_KEY non trovata. Impostala in config.env o nell'ambiente.")
     df, model, embeddings, semantic = load_corpus()
     retrievers = Retrievers(df, model, embeddings, semantic, args)
-    arms = list(args.arms or ["base", "mod1"])
+    arms = list(args.arms or ["base", "mod1_regex"])
     jobs = []
     for task in args.tasks:
-        targets = select_targets(df, task, args.folds, args.limit, SEED, False)
+        targets = select_targets(df, task, args.folds, args.limit, SEED)
         for arm in arms:
-            signature = json.dumps({**ARMS[arm], "k": MAX_EXAMPLES,
+            signature = json.dumps({**arm_config(arm), "k": MAX_EXAMPLES,
                 "k_min": MIN_EXAMPLES, "candidates": args.candidates,
                 "bytes": CONTEXT_BYTES, "semantic": bool(semantic),
                 "gate_precision": args.gate_precision if ARMS[arm]["gate"] else None,
@@ -283,28 +306,113 @@ def run_llm(args):
             jobs += [(arm, task, row, signature) for row in targets]
     done = {(r["arm"], r["task"], r["key"], r.get("config")) for r in read_records(args.output)
             if r.get("status") != "error" and r.get("model") == MODEL_NAME}
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    # Timeout HTTP esplicito + retry gestiti solo da classify_all (niente attese silenziose dell'SDK)
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(
+            timeout=int(args.timeout * 1000),
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
     asyncio.run(classify_all(args, client, MODEL_NAME, retrievers, jobs, done))
     print(report(read_records(args.output)))
 
 
+# Riduce gli esempi recuperati ai soli metadati utili per la traccia decisionale
+def compact_retrieved(examples):
+    return [{"id": e["example_id"], "output": e["output"], "score": e.get("score")}
+            for e in (examples or [])]
+
+
+# Verifica se le etichette gold compaiono negli esempi recuperati: esatto, sparso, parziale, assente
+def gold_coverage(gold, retrieved, task):
+    gold_set = set(gold or [])
+    if not retrieved or not gold_set:
+        return "assente"
+    ex_sets = [{e["output"]} if task == "element" else set(e["output"]) for e in retrieved]
+    if any(es == gold_set for es in ex_sets):
+        return "esatto"
+    union = set().union(*ex_sets)
+    if gold_set <= union:
+        return "sparso"
+    if gold_set & union:
+        return "parziale"
+    return "assente"
+
+def _enrich_errors(wrong_records):
+    if not wrong_records:
+        return {}
+    from pre_agent import load_dataset_from_folder
+    folder = os.getenv("DEMOSTHENES_DATASET_DIR", str(BASE_DIR / "demosthenes_updated_json"))
+    df = load_dataset_from_folder(folder)
+    return {row["file"] + ":" + str(row["id"]): row["text"]
+            for row in df.to_dict(orient="records")}
+
+
+# Formatta i passaggi decisionali (esempi, gate, spiegazione LLM) di un singolo errore
+def _format_error_trace(rec, text=""):
+    used = set(rec.get("used_example_ids") or [])
+    cov = rec.get("gold_in_examples") or gold_coverage(rec["gold"], rec.get("retrieved"), rec["task"])
+    lines = [
+        f"[{rec['task']} | {rec['arm']} | {rec['key']} | fold {rec.get('fold', '?')}]",
+        f"  Gold: {rec['gold']}  ->  Predetto: {rec['labels']}  |  Deciso da: {rec.get('decided_by', '?')}  |  Gold negli esempi: {cov}",
+    ]
+    if text:
+        snippet = " ".join(str(text).split())
+        if len(snippet) > 220:
+            snippet = snippet[:217] + "..."
+        lines.append(f'  Testo: "{snippet}"')
+    retrieved = rec.get("retrieved") or []
+    lines.append(f"  1. Esempi recuperati ({len(retrieved)}):")
+    for idx, ex in enumerate(retrieved, start=1):
+        tag = " [citato da LLM]" if ex["id"] in used else ""
+        score = f" score={ex['score']:.4f}" if ex.get("score") is not None else ""
+        lines.append(f"     - [{idx}] {ex['id']}  output={ex['output']}{score}{tag}")
+    gate = rec.get("gate")
+    if isinstance(gate, dict):
+        if gate.get("decided"):
+            lines.append(
+                f"  2. Gate: DECISO -> {gate.get('labels')} "
+                f"(prec_train={gate.get('training_precision')}, lb={gate.get('precision_lower_bound')}, "
+                f"soglia={gate.get('required_precision')})")
+        else:
+            lines.append(f"  2. Gate: non deciso ({gate.get('reason', '-')})")
+    if rec.get("explanation"):
+        lines.append(f"  3. Spiegazione/cue LLM: {rec['explanation']}")
+    guardrail = rec.get("guardrail")
+    if isinstance(guardrail, dict) and guardrail.get("applied"):
+        lines.append(f"  4. Guardrail scheme: {guardrail.get('before')} -> {guardrail.get('after')}")
+    return "\n".join(lines)
+
+
 # Legge il file JSONL e stampa la tabella di confronto sui passaggi comuni a tutti i bracci
-def report(records):
+def report(records, include_errors=True, error_examples=2, all_errors=False, tasks=None, arms=None):
     latest = {}
     for record in records:
-        latest[(record["arm"], record["task"], record["key"])] = record
+        if record["arm"] in ARMS:
+            slot = (record["arm"], record["task"], record["key"])
+            prev = latest.get(slot)
+            # Non sovrascrivere un risultato valido con un errore di rete/quota successivo
+            if prev is None or record.get("status") != "error" or prev.get("status") == "error":
+                latest[slot] = record
     by_task = defaultdict(lambda: defaultdict(dict))
     for (arm, task, key), record in latest.items():
+        if tasks and task not in tasks:
+            continue
+        if arms and arm not in arms:
+            continue
         by_task[task][arm][key] = record
     mean = lambda values: (f"{np.mean(values):.0f}" if values else "-")
     rows = []
+    selected_groups = []
     for task in sorted(by_task):
-        arms = by_task[task]
-        common = set.intersection(*(set(v) for v in arms.values()))
-        for arm in [a for a in ARMS if a in arms]:
-            items = [arms[arm][key] for key in sorted(common)]
+        task_arms = by_task[task]
+        common = set.intersection(*(set(v) for v in task_arms.values()))
+        for arm in [a for a in ARMS if a in task_arms]:
+            items = [task_arms[arm][key] for key in sorted(common)]
             if not items:
                 continue
+            selected_groups.append((task, arm, items))
             golds = [set(r["gold"]) for r in items]
             predictions = [set(r["labels"]) for r in items]
             valid = [r for r in items if r["status"] != "error"]
@@ -324,15 +432,60 @@ def report(records):
                 f"{np.percentile(latency, 95):.2f}" if valid else "-"])
     if not rows:
         return "Nessun risultato confrontabile."
-    return table(["task", "braccio", "n", "macroF1", "esatte", "astenute", "errori",
-                  "senza LLM", "token in", "token out", "token tot", "chiamate", "esempi",
-                  "s medi", "s p95"], rows)
+    output = [table(["task", "braccio", "n", "macroF1", "esatte", "astenute", "errori",
+                     "senza LLM", "token in", "token out", "token tot", "chiamate", "esempi",
+                     "s medi", "s p95"], rows)]
+    if not include_errors:
+        return "\n".join(output)
+
+    all_wrong = [r for _, _, items in selected_groups for r in items
+                 if r["status"] != "error" and set(r["gold"]) != set(r["labels"])]
+    texts = _enrich_errors(all_wrong)
+    err_rows = []
+    traces = []
+    for task, arm, items in selected_groups:
+        wrong = [r for r in items if r["status"] != "error" and set(r["gold"]) != set(r["labels"])]
+        covs = Counter(r.get("gold_in_examples") or gold_coverage(r["gold"], r.get("retrieved"), task)
+                       for r in wrong)
+        deciders = Counter(r.get("decided_by") or "?" for r in wrong)
+        err_rows.append([
+            task, arm, len(items), len(wrong),
+            covs["esatto"], covs["sparso"], covs["parziale"], covs["assente"],
+            deciders["llm"], deciders["gate"],
+        ])
+        if all_errors:
+            picked = wrong
+        elif error_examples > 0 and wrong:
+            # Mostra prima almeno un caso con gold assente/parziale e uno con gold esatto
+            picked = []
+            for want in ("assente", "parziale", "esatto", "sparso"):
+                for r in wrong:
+                    cov = r.get("gold_in_examples") or gold_coverage(r["gold"], r.get("retrieved"), task)
+                    if cov == want and r not in picked and len(picked) < error_examples:
+                        picked.append(r)
+                        break
+            for r in wrong:
+                if r not in picked and len(picked) < error_examples:
+                    picked.append(r)
+        else:
+            picked = []
+        for r in picked:
+            traces.append(_format_error_trace(r, texts.get(r["key"], "")))
+
+    output.append("\nAnalisi errori (gold negli esempi recuperati):")
+    output.append(table(
+        ["task", "braccio", "n", "sbagliati", "gold esatto", "gold sparso", "parziale",
+         "gold assente", "err LLM", "err gate"], err_rows))
+    if traces:
+        output.append("\nPassaggi decisionali (esempi di errori):")
+        output.append("\n\n".join(traces))
+    return "\n".join(output)
 
 
 # Legge il comando (proxy, llm, report) e le opzioni da terminale
 #aggiunge tutte le indicazioni per gestire i parametri di esecuzione
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Confronto strategie RAG (base, try1, try2, mod1)")
+    parser = argparse.ArgumentParser(description="Confronto strategie RAG (base, mod1_regex, mod2)")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def common(p, limit):
@@ -351,14 +504,24 @@ def parse_args(argv=None):
     common(llm, 50)
     llm.add_argument("--output", type=Path, default=BASE_DIR / "results" / "rag_compare.jsonl")
     llm.add_argument("--concurrency", type=int, default=4)
-    llm.add_argument("--retries", type=int, default=2)
-    llm.add_argument("--retry-wait", type=float, default=1.0)
+    llm.add_argument("--retries", type=int, default=4)
+    llm.add_argument("--retry-wait", type=float, default=2.0)
+    llm.add_argument("--timeout", type=float, default=35.0,
+                     help="Timeout HTTP in secondi per singola chiamata Gemini")
     llm.add_argument("--min-interval", type=float, default=0.0)
     rep = commands.add_parser("report", help="Riepilogo file JSONL")
     rep.add_argument("file", type=Path)
+    rep.add_argument("--tasks", nargs="+", choices=list(TASK_COLUMNS))
+    rep.add_argument("--arms", nargs="+", choices=list(ARMS))
+    rep.add_argument("--no-errors", action="store_true",
+                     help="Stampa solo la tabella principale senza l'analisi degli errori")
+    rep.add_argument("--error-examples", type=int, default=2,
+                     help="Numero di errori con traccia decisionale da mostrare per task/braccio")
+    rep.add_argument("--all-errors", action="store_true",
+                     help="Mostra la traccia decisionale di tutti i casi sbagliati")
     args = parser.parse_args(argv)
-    if args.command == "llm" and (args.retry_wait < 0 or args.min_interval < 0):
-        parser.error("--retry-wait e --min-interval non possono essere negativi")
+    if args.command == "llm" and (args.retry_wait < 0 or args.min_interval < 0 or args.timeout <= 0):
+        parser.error("--retry-wait e --min-interval non possono essere negativi; --timeout deve essere > 0")
     if args.command != "report":
         args.folds = set(args.folds)
     return args
@@ -373,7 +536,12 @@ def main(argv=None):
     elif args.command == "llm":
         run_llm(args)
     else:
-        print(report(read_records(args.file)))
+        print(report(read_records(args.file),
+                     include_errors=not args.no_errors,
+                     error_examples=args.error_examples,
+                     all_errors=args.all_errors,
+                     tasks=args.tasks,
+                     arms=args.arms))
 
 
 if __name__ == "__main__":

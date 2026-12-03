@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-from create_df import CROSSVALFOLDS, _fold_for
 
 from data_utils import (
     as_list,
@@ -19,6 +18,33 @@ from data_utils import (
     extract_document_name,
     get_document_payload,
 )
+
+CROSSVALFOLDS = {
+    "1000": "1", "1001": "1", "1002": "1",
+    "1003": "2", "1004": "2", "1005": "2",
+    "1006": "3", "1007": "3", "1008": "3",
+    "1009": "4", "1010": "4", "1011": "4",
+    "1012": "5", "1013": "5", "1014": "5",
+    "1015": "3", "1016": "1", "1017": "1",
+    "1018": "1", "1019": "1", "1020": "1",
+    "1021": "2", "1022": "2", "1023": "2",
+    "1024": "2", "1025": "5", "1026": "5",
+    "1027": "3", "1028": "3", "1029": "3",
+    "1030": "4", "1031": "4", "1032": "4",
+    "1033": "4", "1034": "4", "1035": "2",
+    "1036": "3", "1037": "5", "1038": "5",
+    "1039": "5",
+}
+
+
+def _fold_for(filename: str, crossvalfolds: Dict[str, str]) -> int:
+    stem = Path(filename).stem
+    match = re.search(r"(\d+)$", stem)
+    key = match.group(1) if match else stem
+    try:
+        return int(crossvalfolds.get(key, 0))
+    except (TypeError, ValueError):
+        return 0
 
 try:
     from sentence_transformers import SentenceTransformer
@@ -249,7 +275,10 @@ def build_vector_index(df, cache_dir=None):
 
     model_name = os.getenv("DEMOSTHENES_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
     try:
-        model = SentenceTransformer(model_name)
+        try:
+            model = SentenceTransformer(model_name, local_files_only=True)
+        except Exception:
+            model = SentenceTransformer(model_name)
         digest = hashlib.sha256(json.dumps(
             {"version": 1, "model": model_name, "texts": docs},
             ensure_ascii=False).encode("utf-8")).hexdigest()

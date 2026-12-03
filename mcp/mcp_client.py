@@ -237,9 +237,7 @@ def parse_args():
                         default=int(os.getenv("RAG_HOLDOUT_FOLD", "5")))
     parser.add_argument("--rag-strategy", choices=list(STRATEGIES),
                         default=(os.getenv("RAG_STRATEGY") or "hybrid").strip().lower(),
-                        help="Strategia: hybrid, adaptive o cascade")
-    parser.add_argument("--rag-searches", type=int, choices=range(1, 4), default=None,
-                        help="Ricerche max (default: 2 hybrid, 1 altrimenti)")
+                        help="Strategia: hybrid o cascade")
     parser.add_argument("--rag-examples", type=int, choices=range(1, 11), default=5)
     parser.add_argument("--rag-min-examples", type=int, choices=range(1, 11), default=3,
                         help="Min esempi con vicini concordi")
@@ -256,13 +254,11 @@ def parse_args():
     if not 512 <= args.rag_context_bytes <= 48000:
         parser.error("--rag-context-bytes deve essere tra 512 e 48000")
     if args.rag_strategy not in STRATEGIES:
-        parser.error("RAG_STRATEGY deve essere hybrid, adaptive oppure cascade")
+        parser.error("RAG_STRATEGY deve essere hybrid oppure cascade")
     if not 0.5 <= args.rag_gate_precision <= 1:
         parser.error("--rag-gate-precision deve essere tra 0.5 e 1")
     if args.rag_marker_bias is not None and not 0 <= args.rag_marker_bias <= 5:
         parser.error("--rag-marker-bias deve essere tra 0 e 5")
-    if args.rag_searches is None:
-        args.rag_searches = 1 if args.rag_strategy in SINGLE_PASS else 2
     return args
 
 
@@ -307,7 +303,7 @@ async def main(args=None):
                 result = await classify_with_rag(
                     client, mcp_retriever(session), MODEL_NAME,
                     text, task=task, exclude_doc_id=args.exclude_doc,
-                    max_searches=args.rag_searches, top_k=args.rag_examples,
+                    top_k=args.rag_examples,
                     max_context_bytes=args.rag_context_bytes,
                     compact=args.rag_strategy in SINGLE_PASS,
                     use_gate=args.rag_strategy == "cascade")
