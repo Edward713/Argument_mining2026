@@ -1,12 +1,13 @@
 # Strategie di selezione per riduzione chiamate e costo chiamate ed esempi in base ad accordo vicini (primi) e skip LLM se vicini unanimi e affidabili sul training set
+# label_gate=True: anche gate per singola etichetta su type/scheme (rag_label_gate.py)
 import math
 
 from rag_mod.rag_few_shot import FewShotRetriever, json_bytes, normalized
+from rag_mod.rag_label_gate import LABEL_GATE_TASKS, LabelGate, document_order
 
 
 STRATEGIES = ("hybrid", "cascade")
 DEFAULT_MARKER_BIAS = 0.7
-SINGLE_PASS = ("cascade",)
 
 
 # Limite inferiore al 95% (margine per capire se label è affidabile sul training set)
@@ -24,7 +25,9 @@ class CascadeRetriever(FewShotRetriever):
     strategy = "cascade"
 
     def __init__(self, df, *args, min_examples=3, pool_size=15,
-                 gate_neighbours=3, gate_precision=0.92, gate_support=10, **kwargs):
+                 gate_neighbours=3, gate_precision=0.92, gate_support=10,
+                 label_gate=False, label_gate_f1=0.85, label_gate_leak=0.05,
+                 label_gate_markers=True, **kwargs):
         if min_examples < 1 or not 2 <= pool_size <= 25:
             raise ValueError("min_examples >= 1 e pool_size tra 2 e 25.")
         if gate_neighbours < 2 or not 0.5 <= gate_precision <= 1 or gate_support < 1:
@@ -36,7 +39,23 @@ class CascadeRetriever(FewShotRetriever):
         self.gate_precision = gate_precision
         self.gate_support = gate_support
         self._reliability = {}
+        # Gate per etichetta (type/scheme), addestrato al primo uso sul solo training
+        self.label_gate = label_gate
+        self.label_gate_f1 = label_gate_f1
+        self.label_gate_leak = label_gate_leak
+        self.label_gate_markers = label_gate_markers
+        self._label_gates = {}
+        self._order, self._order_aliases = document_order(df) if label_gate else ({}, {})
+        self._order_aliases = self._order_aliases.get("aliases", {}) if self._order_aliases else {}
         super().__init__(df, *args, **kwargs)
+
+    def label_gate_for(self, task):
+        if task not in self._label_gates:
+            self._label_gates[task] = LabelGate(
+                self, task, precision=self.gate_precision, reliable_f1=self.label_gate_f1,
+                max_leak=self.label_gate_leak, order=self._order or None,
+                aliases=self._order_aliases, use_markers=self.label_gate_markers)
+        return self._label_gates[task]
 
     # Primi candidati in ordine di ranking
     def _pool(self, candidates, size):
@@ -144,22 +163,11 @@ class CascadeRetriever(FewShotRetriever):
         own_query = normalized(query) == normalized(target_text or query)
         if own_query and not exclude_example_ids:
             result["gate"] = self._gate(task, answer)
+            if self.label_gate and task in LABEL_GATE_TASKS:
+                result["label_gate"] = self.label_gate_for(task).decide(
+                    target_text or query, exclude_doc_id)
         else:
             result["gate"] = {"decided": False, "reason": "ricerca non sul passaggio originale"}
         return result
 
 
-# retriever per la strategia richiesta
-def make_retriever(df, *args, strategy="hybrid", min_examples=3, pool_size=15,
-                   gate_neighbours=3, gate_precision=0.92,
-                   gate_support=10, marker_bias=None, **kwargs):
-    if strategy not in STRATEGIES:
-        raise ValueError("strategy deve essere hybrid oppure cascade.")
-    if marker_bias is None:
-        marker_bias = DEFAULT_MARKER_BIAS if strategy == "cascade" else 0.0
-    kwargs["marker_bias"] = marker_bias
-    if strategy == "hybrid":
-        return FewShotRetriever(df, *args, **kwargs)
-    return CascadeRetriever(df, *args, min_examples=min_examples, pool_size=pool_size,
-                            gate_neighbours=gate_neighbours, gate_precision=gate_precision,
-                            gate_support=gate_support, **kwargs)

@@ -92,6 +92,44 @@ TYPE_PROMPT_CUES = {
     "Avvocato_Generale": [r"\bAdvocate General\b", r"\b(?:his|her) Opinion\b"],
 }
 
+# v3: marcatori Class estesi (usati solo dal filtro post-LLM e dai detected_cues delle modalità *_v3,
+# per non cambiare retrieval e label gate delle modalità già valutate)
+CLASS_CUES_V3 = SCHEME_MARKERS_V2["Class"][1] + [
+    r"cumulative (?:conditions|criteria)",
+    r"there must,?\s+(?:first|second|third|fourth),?\s+be",
+    r"\bfor .{1,60} to be (?:classified|categorised|characterised|regarded) as",
+]
+
+# _ci (bm25_legalbert_best_v3_votes_en_ci): marcatori Class estesi alle forme dei test enumerati
+# (condizioni dell'aiuto di Stato, "is of general application if", "directly concerned"...).
+# Sul corpus: recall sui Class gold 0.43 -> 0.68 a parità di precisione (0.64).
+CLASS_CUES_CI = CLASS_CUES_V3 + [
+    r"\b(?:first|second|third|fourth|firstly|secondly|thirdly|fourthly)\b,?\s+(?:it|the intervention|that intervention|the measure|that measure|there)\s+must",
+    r"liable to affect trade between (?:the )?Member States",
+    r"distort or threaten to distort competition",
+    r"confer an? (?:selective )?advantage",
+    r"intervention by the State or through State resources",
+    r"\bsets? out (?:four|three|two|the) conditions",
+    r"\bis of general application if\b",
+    r"for (?:a person|an individual|it|that measure|a measure) to be (?:directly|individually) concerned",
+    r"\bclassification as .{0,15}aid.{0,40} requires",
+    r"\ball (?:the|those) conditions (?:set out|laid down|are (?:met|fulfilled|satisfied))",
+]
+
+# _rescue (bm25_legalbert_best_v3_votes_en_ci_rescue): metodi di interpretazione espliciti della Corte
+# (letterale: wording/limbs; sistematico: una norma letta insieme o alla luce di un'altra; storico: lavori
+# preparatori). Con una fonte bloccata dal gate (Rule/Prec/Aut) l'LLM omette spesso Itpr: se uno di questi
+# marcatori compare, la modalità _rescue aggiunge Itpr. Sui passaggi con fonte bloccata dei fold tenuti fuori,
+# esclusi i 95 usati per l'analisi degli errori, Itpr è presente nel 64% dei casi in cui scatta (base: 20%).
+ITPR_METHOD_CUES = [
+    r"read (?:in conjunction|together) with",
+    r"in conjunction with",
+    r"read in the light of",
+    r"legislative history|origin of the provision|drafting history|travaux pr[ée]paratoires",
+    r"\bwording\b",
+    r"\blimbs?\b",
+]
+
 _HYPHENS = re.compile("[‐-―]")
 
 
@@ -101,54 +139,32 @@ def _compile_union(patterns):
 
 _SCHEME_V2_COMPILED = {k: _compile_union(v[1]) for k, v in SCHEME_MARKERS_V2.items()}
 _TYPE_PROMPT_COMPILED = {k: _compile_union(v) for k, v in TYPE_PROMPT_CUES.items()}
-
-_VETO_AUT = re.compile(r"\bAdvocate General\b|\b(?:his|her) Opinion\b", re.IGNORECASE)
-_VETO_RULE = re.compile(
-    r"\bArticles?\b|\bTreat(?:y|ies)\b|\bRegulations?\b|\bDirectives?\b|\bTFEU\b"
-    r"|\bEC\b|\bCS\b|\bStatute\b|\bRules of Procedure\b|\bCode\b|\blegislative\b|\bprovisions?\b",
-    re.IGNORECASE,
-)
-_VETO_PREC = re.compile(
-    r"case-law|\bCase\s+[CT]|\bJoined Cases\b|\b[CT]-\d+/\d+\b|\bEU:[CT]:|\bECR\b"
-    r"|\bjudgment\s+(?:of|in)\b|\bthat\s+judgment\b|\border\s+of\b|\bv\s+[A-Z]"
-    r"|\bCourt\s+has\s+|\bCourt\s+(?:held|ruled|stated|found|pointed|recalled)\b|\bsee,",
-    re.IGNORECASE,
-)
+_CLASS_V3 = _compile_union(CLASS_CUES_V3)
+_CLASS_CI = _compile_union(CLASS_CUES_CI)
+_ITPR_METHOD = _compile_union(ITPR_METHOD_CUES)
 
 
-def detect_prompt_cues(task, text):
+def class_cue(text):
+    return bool(_CLASS_V3.search(_HYPHENS.sub("-", str(text))))
+
+
+def class_cue_ci(text):
+    return bool(_CLASS_CI.search(_HYPHENS.sub("-", str(text))))
+
+
+def itpr_method_cue(text):
+    return bool(_ITPR_METHOD.search(_HYPHENS.sub("-", str(text))))
+
+
+def detect_prompt_cues(task, text, v3=False, class_ci=False):
     clean = _HYPHENS.sub("-", str(text))
     if task == "scheme":
-        return [name for name, rx in _SCHEME_V2_COMPILED.items() if rx.search(clean)]
+        class_rx = _CLASS_CI if class_ci else _CLASS_V3
+        return [name for name, rx in _SCHEME_V2_COMPILED.items()
+                if (class_rx if (v3 or class_ci) and name == "Class" else rx).search(clean)]
     if task == "type":
         return [name for name, rx in _TYPE_PROMPT_COMPILED.items() if rx.search(clean)]
     return []
-
- #verifica/integra solo Aut, Rule, Prec con evidenza esplicita
-def apply_scheme_guardrail(text, labels, allowed_labels):
-    clean = _HYPHENS.sub("-", str(text))
-    allowed = set(allowed_labels)
-    before = sorted(set(labels) & allowed)
-    result = set(before)
-
-    if "Aut" in result and not _VETO_AUT.search(clean):
-        result.discard("Aut")
-    if "Aut" in allowed and _SCHEME_V2_COMPILED["Aut"].search(clean):
-        result.add("Aut")
-
-    if "Rule" in allowed and _SCHEME_V2_COMPILED["Rule"].search(clean):
-        result.add("Rule")
-    if "Rule" in result and not _VETO_RULE.search(clean):
-        result.discard("Rule")
-
-    if "Prec" in result and not _VETO_PREC.search(clean):
-        result.discard("Prec")
-
-    if not result and "Itpr" in allowed:
-        result.add("Itpr")
-
-    after = sorted(result)
-    return after, {"applied": after != before, "before": before, "after": after}
 
 
 class MarkerIndex:

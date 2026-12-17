@@ -1,0 +1,10 @@
+task    tecnica                 backend                 n     macroF1 voto  copertura gold  insieme gold  vicini concordi  senza LLM  esatte gate  esempi  byte demo  ms medi  ms p95
+------  ----------------------  ----------------------  ----  ------------  --------------  ------------  ---------------  ---------  -----------  ------  ---------  -------  ------
+type    bm25                    bm25                    2381  0.810         0.983           0.947         -                -          -            5.00    2225       4.2      6.0
+type    legalbert               legalbert               2381  0.846         0.978           0.943         -                -          -            5.00    2286       142.4    250.2
+type    bm25_legalbert          bm25+dense_rrf          2381  0.853         0.984           0.956         -                -          -            5.00    2345       5.3      7.3
+type    bm25_legalbert_markers  bm25+dense_rrf+markers  2381  0.865         0.980           0.954         -                -          -            5.00    2311       6.0      8.4
+scheme  bm25                    bm25                    943   0.449         0.942           0.788         -                -          -            5.00    2447       4.4      6.1
+scheme  legalbert               legalbert               943   0.394         0.943           0.791         -                -          -            5.00    2494       4.5      6.1
+scheme  bm25_legalbert          bm25+dense_rrf          943   0.490         0.953           0.808         -                -          -            5.00    2553       5.3      7.5
+scheme  bm25_legalbert_markers  bm25+dense_rrf+markers  943   0.559         0.950           0.863         -                -          -            5.00    2503       6.2      8.8
